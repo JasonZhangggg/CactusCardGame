@@ -45,7 +45,7 @@ function deal(s) {
   s.deck = fullDeck(s.players.length);
   s.players.forEach((p) => { p.hand = [s.deck.pop(), s.deck.pop(), s.deck.pop(), s.deck.pop()]; p.ready = false; p.peeked = []; });
   s.discard = [s.deck.pop()];
-  Object.assign(s, { status: "peek", round: s.round + 1, phase: "draw", drawn: null, drawnFrom: null, power: null, pending: null, cactusBy: null, turnsLeft: null });
+  Object.assign(s, { status: "peek", round: s.round + 1, phase: "draw", drawn: null, drawnFrom: null, power: null, queue: [], cactusBy: null, turnsLeft: null });
   fx(s, [], "deal");
   log(s, `Round ${s.round}: dealt. Peek at ${s.peekCount} card${s.peekCount === 1 ? "" : "s"}.`);
 }
@@ -57,20 +57,23 @@ function endRound(s) {
   s.last = { scores, winners, cactusBy: s.cactusBy };
   s.chooserId = s.players[winners[0]].id;
   s.status = "roundEnd";
-  s.pending = null;
+  s.queue = [];
   log(s, `Round over. ${winners.map((i) => nm(s, i)).join(" & ")} won with ${best}.`);
 }
 const POWERS = new Set(["J", "Q", "A"]);
-// Who is using a Jack, Queen or Ace right now. A matched power card pauses the turn
-// (s.pending) until it is used; a swapped-out one belongs to the player whose turn it is.
-function activePower(s) {
-  if (s.status !== "play") return null;
-  if (s.pending) return s.pending;
-  return s.phase === "power" ? { who: s.turn, power: s.power } : null;
+const POWER_NAME = { J: "Jack", Q: "Queen", A: "Ace" };
+// Jacks, Queens and Aces waiting to be used, oldest first. The turn player's swapped-out
+// power (phase "power") always started before anything matched onto it, so it leads.
+// Matched powers queue behind it; the turn can't move on until the queue is empty.
+function powerLine(s) {
+  if (s.status !== "play") return [];
+  const own = s.phase === "power" ? [{ who: s.turn, power: s.power, own: true }] : [];
+  return [...own, ...(s.queue || [])];
 }
+const activePower = (s) => powerLine(s)[0] || null;
 function finishPower(s) {
-  if (s.pending) s.pending = null;
-  else endTurn(s);
+  if (activePower(s)?.own) endTurn(s);
+  else s.queue.shift();
 }
 function startPlayIfReady(s) {
   if (!s.players.every((x) => x.ready)) return;
@@ -95,8 +98,9 @@ function act(s, pid, m, online = new Set()) {
   const isHost = s.hostId === pid, canDeal = s.chooserId === pid || (isHost && !chooserHere);
   const myTurn = s.status === "play" && s.turn === i;
   const ap = activePower(s), myPower = ap && ap.who === i ? ap.power : null;
-  const TURN_MOVES = ["draw", "take", "cactus", "swap", "match"];
-  if (s.pending && TURN_MOVES.includes(m.type)) return `Wait for ${nm(s, s.pending.who)} to use their ${{ J: "Jack", Q: "Queen", A: "Ace" }[s.pending.power]}.`;
+  s.queue = s.queue || [];
+  const TURN_MOVES = ["draw", "take", "cactus", "swap"];
+  if (s.queue.length && TURN_MOVES.includes(m.type)) return `Wait for ${nm(s, s.queue[0].who)} to use their ${POWER_NAME[s.queue[0].power]}.`;
   const hand = p.hand;
   const si = Number.isInteger(m.si) ? m.si : -1;
 
@@ -192,10 +196,14 @@ function act(s, pid, m, online = new Set()) {
     }
     case "match": {
       if (s.status !== "play" || !s.discard.length || !hand[si]) return "Nothing to match right now.";
-      if (myTurn && s.phase !== "draw") return "Finish your turn first.";
+      if (myTurn && s.phase === "decide") return "Swap the card you are holding first.";
       const c = hand[si], top = s.discard[s.discard.length - 1];
       if (rank(c) === rank(top)) { hand[si] = null; s.discard.push(c); fx(s, [], "match", { who: i, ok: true, si, card: c }); log(s, `${p.name} matched a ${pretty(c)} onto the pile!`);
-        if (POWERS.has(rank(c))) { s.pending = { who: i, power: rank(c) }; log(s, `${p.name} gets to use the ${pretty(c)}.`); } }
+        if (POWERS.has(rank(c))) {
+          const ahead = powerLine(s).length;
+          s.queue.push({ who: i, power: rank(c) });
+          log(s, ahead ? `${p.name} will use the ${pretty(c)} after the ${ahead === 1 ? "current power" : ahead + " powers ahead"}.` : `${p.name} gets to use the ${pretty(c)}.`);
+        } }
       else if (!ensureDeck(s)) log(s, `${p.name} missed a match with a ${pretty(c)}.`);
       else { hand.push(s.deck.pop()); fx(s, [{ from: "deck", to: `p:${i}:${hand.length - 1}` }], "match", { who: i, ok: false, si, card: c }); log(s, `${p.name} tried a ${pretty(c)} on a ${pretty(top)}: wrong, so they take a penalty card.`); }
       return;
@@ -208,7 +216,7 @@ function act(s, pid, m, online = new Set()) {
         log(s, `The host started without ${away.map((x) => x.name).join(", ")}.`);
         startPlayIfReady(s); return;
       }
-      if (isHost && s.pending && !online.has(s.players[s.pending.who]?.id)) { log(s, `The host skipped ${nm(s, s.pending.who)}'s power.`); s.pending = null; return; }
+      if (isHost && s.queue.length && !activePower(s).own && !online.has(s.players[s.queue[0].who]?.id)) { log(s, `The host skipped ${nm(s, s.queue[0].who)}'s power.`); s.queue.shift(); return; }
       if (!isHost || s.status !== "play" || myTurn) return "Only the host can skip someone's turn.";
       if (s.drawn) { s.discard.push(s.drawn); fx(s, [{ from: "held", to: "discard" }]); }
       log(s, `The host skipped ${nm(s, s.turn)}'s turn.`); endTurn(s); return;
@@ -223,7 +231,7 @@ function view(s, pid, online) {
   return {
     code: s.code, you: me, status: s.status, round: s.round, peekCount: s.peekCount,
     hostIdx: s.players.findIndex((p) => p.id === s.hostId), chooserIdx: s.players.findIndex((p) => p.id === s.chooserId),
-    turn: s.turn, phase: s.phase, power: s.power, pending: s.pending || null, cactusBy: s.cactusBy, drawnFrom: s.drawnFrom,
+    turn: s.turn, phase: s.phase, power: s.power, powers: powerLine(s).map(({ who, power, own }) => ({ who, power, own: !!own })), cactusBy: s.cactusBy, drawnFrom: s.drawnFrom,
     drawn: s.drawn ? (holderSees ? s.drawn : "X") : null,
     deckCount: s.deck.length, discardTop: s.discard[s.discard.length - 1] || null,
     players: s.players.map((p, i) => ({

@@ -95,7 +95,7 @@ function rulesHtml(open=false){ return `
     <li>On your turn, <b>draw</b> from the deck or <b>take the top discard</b>, then swap it with one of your cards. You can't throw away the card you just drew.</li>
     <li>The card you swap out goes on the discard pile. If it's a <b>Jack</b>, you blind-swap any two cards. A <b>Queen</b> lets you peek at any one card. An <b>Ace</b> makes another player draw a card.</li>
     <li>Points: Joker −1, red King 0, Ace 1, 2–10 face value, Jack, Queen and black King 10.</li>
-    <li><b>Match</b> any time: throw one of your cards onto a discard of the same rank. Guess wrong and you take a penalty card. Matching a Jack, Queen or Ace lets you use its power straight away.</li>
+    <li><b>Match</b> any time: throw one of your cards onto a discard of the same rank. Guess wrong and you take a penalty card. Matching a Jack, Queen or Ace lets you use its power. If someone is already using a power, yours waits in line until theirs is done.</li>
     <li>Think you're lowest? Call <b>Cactus</b> instead of drawing. Everyone else gets one last turn, then hands are scored.</li>
   </ul>
   <div class="values">${['*R','KH','AS','7D','10C','JH','QS','KS'].map(c => cardHtml(c,{pts:true})).join('')}</div>
@@ -141,8 +141,10 @@ function renderEntry(msg=''){
 
 /* ---------- clicks ---------- */
 const myTurn = () => S.status==='play' && S.turn===S.you;
-// The power being used right now: a matched card (S.pending) pauses the turn; otherwise the turn player's swapped-out card.
-const activePower = () => S.status!=='play' ? null : S.pending || (S.phase==='power' ? { who:S.turn, power:S.power } : null);
+// S.powers lists Jacks, Queens and Aces waiting to be used, oldest first; only the first can be used.
+// While a matched one (own: false) is in line, the turn can't move on.
+const activePower = () => (S.status==='play' && S.powers && S.powers[0]) || null;
+const matchedWaiting = () => S.status==='play' && (S.powers || []).some(p => !p.own);
 const myPower = () => { const ap = activePower(); return ap && ap.who===S.you ? ap.power : null; };
 const POWER_NAME = { J:'Jack', Q:'Queen', A:'Ace' };
 function onCard(pi, si){
@@ -152,7 +154,7 @@ function onCard(pi, si){
   if (S.status!=='play') return;
   if (ui.mode==='match') { if (pi!==mi) return; ui.mode=null; render(); return send({type:'match', si}); }
   const mp = myPower();
-  if (!mp) { if (myTurn() && !S.pending && S.phase==='decide' && pi===mi) send({type:'swap', si}); return; }
+  if (!mp) { if (myTurn() && !matchedWaiting() && S.phase==='decide' && pi===mi) send({type:'swap', si}); return; }
   if (mp==='J') {
     if (pi===S.cactusBy) return toast("The Cactus caller's cards are locked.", 'warn');
     const k = pi+':'+si, at = ui.sel.indexOf(k);
@@ -166,7 +168,7 @@ function onCard(pi, si){
 
 /* ---------- table ---------- */
 function handHtml(pi){
-  const p = S.players[pi], mine = pi===S.you, turn = myTurn() && !S.pending, mp = myPower();
+  const p = S.players[pi], mine = pi===S.you, turn = myTurn() && !matchedWaiting(), mp = myPower();
   const peeked = p.hand.filter(c => c && c!=='X').length;
   return `<div class="hand">` + p.hand.map((c, si) => {
     const k = pi+':'+si;
@@ -181,7 +183,7 @@ function handHtml(pi){
         else if (mp==='A') click = pi!==S.you && pi!==S.cactusBy;
         else if (turn && S.phase==='decide') click = mine;
       }
-    } else if (S.status==='play' && pi===S.you && myTurn() && !S.pending && !mp && S.phase==='decide' && !p.hand.some(Boolean)) {
+    } else if (S.status==='play' && pi===S.you && myTurn() && !matchedWaiting() && !mp && S.phase==='decide' && !p.hand.some(Boolean)) {
       click = true;
     }
     return cardHtml(shown, {click, anchor:'p:'+k, cls: mine?'me':'', sel: ui.sel.includes(k), pts: S.status==='roundEnd' || (mine && shown!=='X')});
@@ -200,11 +202,13 @@ function prompt(){
   if (ui.mode==='match') return ['Tap the card to throw on the pile', `Only a ${top} matches. A wrong guess costs you a penalty card.`];
   const matchHint = top ? `Know you have a ${top}? Tap Match a card.` : '';
   const mp = myPower(), ap = activePower();
-  const matched = S.pending && mp ? ' (from your match)' : '';
+  const matched = mp && !ap.own ? ' (from your match)' : '';
   if (mp==='J') return [`Jack${matched}: pick 2 cards to swap (${ui.sel.length} of 2)`, "Any cards on the table. Nobody sees them. The Cactus caller's cards are locked."];
   if (mp==='A') return [`Ace${matched}: pick who draws a card`, "Tap any card in that player's hand. They get one extra face-down card."];
   if (mp==='Q') return [`Queen${matched}: peek at any card`, 'Tap any card on the table. Only you will see it.'];
-  if (S.pending) return [`${esc(S.players[ap.who].name)} matched a ${POWER_NAME[ap.power]}`, `Everyone waits while they use it. Then ${esc(S.players[S.turn].name)}'s turn carries on.`];
+  const mine = (S.powers || []).findIndex(p => p.who===S.you);
+  if (mine > 0) return [`Your ${POWER_NAME[S.powers[mine].power]} is ${mine === 1 ? 'next' : 'waiting'} in line`, `Wait for ${esc(S.players[ap.who].name)} to finish their ${POWER_NAME[ap.power]}${mine > 1 ? ` and ${mine - 1} more` : ''}. You can keep matching.`];
+  if (ap && !ap.own) return [`${esc(S.players[ap.who].name)} is using a matched ${POWER_NAME[ap.power]}`, `Then ${esc(S.players[S.turn].name)}'s turn carries on. ${matchHint}`];
   if (!myTurn()) {
     const t = esc(S.players[S.turn].name);
     if (S.phase==='decide') return S.drawnFrom==='discard' ? [`${t} took the ${pretty(S.drawn)}`, 'Watch which card it replaces.'] : [`${t} drew a card`, 'Watch which card it replaces.'];
@@ -293,9 +297,9 @@ function render(){
     actions += `<button class="btn primary" id="readyBtn" ${left>0?'disabled':''}>Ready</button>`;
   }
   if (S.status==='play') {
-    if (turn && !S.pending && S.phase==='draw') actions += `${S.cactusBy===null?'<button class="btn sand" id="cactusBtn" title="Everyone else gets one last turn, then hands are scored">Call Cactus</button>':''}`;
+    if (turn && !matchedWaiting() && S.phase==='draw') actions += `${S.cactusBy===null?'<button class="btn sand" id="cactusBtn" title="Everyone else gets one last turn, then hands are scored">Call Cactus</button>':''}`;
     if (myPower()) actions += `<button class="btn" id="skipBtn">Skip power</button>`;
-    const canMatch = S.discardTop && !S.pending && !(turn && S.phase!=='draw');
+    const canMatch = S.discardTop && !(myTurn() && S.phase==='decide');
     actions += `<button class="btn ${ui.mode==='match'?'on':''}" id="matchBtn" ${canMatch?'':'disabled'}>${ui.mode==='match'?'Cancel match':'Match a card'}</button>`;
     if (isHost && !turn && !S.players[S.turn].online) actions += `<button class="btn" id="skipTurnBtn">Skip ${esc(S.players[S.turn].name)}</button>`;
   }
@@ -313,8 +317,8 @@ function render(){
   }
   const [title, hint] = prompt();
   const held = S.status==='play' && S.drawn;
-  const deckClick = turn && !S.pending && S.phase==='draw' && S.deckCount>0 && ui.mode!=='match';
-  const discClick = turn && !S.pending && ui.mode!=='match' && S.phase==='draw' && S.discardTop ? 'take' : false;
+  const deckClick = turn && !matchedWaiting() && S.phase==='draw' && S.deckCount>0 && ui.mode!=='match';
+  const discClick = turn && !matchedWaiting() && ui.mode!=='match' && S.phase==='draw' && S.discardTop ? 'take' : false;
   const peeking = S.status==='peek';
   const turnbar = S.status==='play' || peeking ? `<div class="turnbar ${turn?'mine':''}">
         <div class="who">${peeking ? `<span>Round ${S.round} · peek at ${S.peekCount} card${S.peekCount===1?'':'s'}</span>` : turn ? 'Your turn' : `${avatar(S.turn, S.players[S.turn].name)}<span>${esc(S.players[S.turn].name)}'s turn</span>`}${S.cactusBy!==null?'<span class="tag">Cactus called · last turns</span>':''}</div>
