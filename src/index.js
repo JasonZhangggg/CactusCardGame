@@ -137,7 +137,15 @@ function act(s, pid, m, online = new Set()) {
       s.cactusBy = i; s.turnsLeft = s.players.length; fx(s, [], "cactus", { who: i }); log(s, `${p.name} called Cactus! Everyone else gets one last turn.`);
       endTurn(s); return;
     case "swap": {
-      if (!myTurn || s.phase !== "decide" || !hand[si]) return "You can't swap that.";
+      if (!myTurn || s.phase !== "decide" || si < 0 || si >= hand.length) return "You can't swap that.";
+      if (!hand[si]) {
+        // Only a player who matched away every card may place a card in an empty slot; otherwise they'd be stuck.
+        if (hand.some(Boolean)) return "Swap with one of your cards.";
+        hand[si] = s.drawn; s.drawn = null;
+        fx(s, [{ from: "held", to: `p:${i}:${si}` }]);
+        log(s, `${p.name} had no cards left, so the drawn card goes into their hand.`);
+        endTurn(s); return;
+      }
       const old = hand[si]; hand[si] = s.drawn; s.discard.push(old);
       fx(s, [{ from: "held", to: `p:${i}:${si}` }, { from: `p:${i}:${si}`, to: "discard" }]);
       s.drawn = null;

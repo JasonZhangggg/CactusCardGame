@@ -181,6 +181,8 @@ function handHtml(pi){
         else if (mp==='A') click = pi!==S.you && pi!==S.cactusBy;
         else if (turn && S.phase==='decide') click = mine;
       }
+    } else if (S.status==='play' && pi===S.you && myTurn() && !S.pending && !mp && S.phase==='decide' && !p.hand.some(Boolean)) {
+      click = true;
     }
     return cardHtml(shown, {click, anchor:'p:'+k, cls: mine?'me':'', sel: ui.sel.includes(k), pts: S.status==='roundEnd' || (mine && shown!=='X')});
   }).join('') + `</div>`;

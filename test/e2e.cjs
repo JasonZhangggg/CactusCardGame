@@ -639,6 +639,70 @@ scenario('matching a Queen reveals a card to the matcher; matching an Ace makes 
   eq((await st(a)).turn, 1, 'still P1 to play');
 });
 
+scenario('stacked power cards: a Jack matched onto a Jack being used', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: { 0: ['JD', '2C', '3C', '4C'], 1: ['JC', '7C', '8C', '9C'] }, discard: ['10H'], next: ['5H'] });
+  await readyAll([a, b]);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(b, () => S.phase === 'decide');
+  await tap(b, '[data-anchor="p:1:0"].click');
+  await until(a, () => S.phase === 'power' && S.power === 'J' && S.discardTop === 'JC', null, 3000, 'P1 is using the swapped-out Jack');
+  await tap(a, '#matchBtn');
+  await tap(a, '[data-anchor="p:0:0"].click');
+  await until(a, () => S.pending && S.pending.who === 0, null, 3000, 'P0 matched a Jack on top of it');
+  await tap(a, '[data-anchor="p:0:1"].click'); await tap(a, '[data-anchor="p:1:2"].click');
+  await until(b, () => !S.pending, null, 3000, 'P0 finished the matched Jack');
+  eq([(await st(b)).phase, (await st(b)).power], ['power', 'J'], 'P1 is back to their own Jack');
+  eq(await count(b, '.card.click'), 7, 'P1 can pick cards for their Jack');
+  await tap(b, '[data-anchor="p:1:1"].click'); await tap(b, '[data-anchor="p:0:3"].click');
+  await until(a, () => S.turn === 0 && S.phase === 'draw', null, 3000, 'turn passes after both Jacks');
+});
+
+scenario('stacked power cards: a second player matches while a matched Jack is pending', async (t) => {
+  const [a, b, c] = await setup(t, 3);
+  await rig(a, { hands: { 0: ['JD', '2C', '3C', '4C'], 1: ['6C', '7C', '8C', '9C'], 2: ['JH', '2D', '3D', '4D'] }, discard: ['JS'] });
+  await readyAll([a, b, c]);
+  await tap(a, '#matchBtn'); await tap(a, '[data-anchor="p:0:0"].click');
+  await until(c, () => S.pending && S.pending.who === 0, null, 3000, 'P0 pending');
+  eq(await count(c, '#matchBtn:not([disabled])'), 0, 'P2 cannot match while a power is pending');
+  await wsSend(c, { type: 'match', si: 0 });
+  await tap(a, '[data-anchor="p:0:1"].click'); await tap(a, '[data-anchor="p:1:2"].click');
+  await until(c, () => !S.pending, null, 3000, 'P0 done');
+  await tap(c, '#matchBtn'); await tap(c, '[data-anchor="p:2:0"].click');
+  await until(c, () => S.pending && S.pending.who === 2, null, 3000, 'P2 matched the second Jack after');
+  await tap(c, '[data-anchor="p:2:1"].click'); await tap(c, '[data-anchor="p:0:2"].click');
+  await until(a, () => !S.pending && S.status === 'play', null, 3000, 'game continues');
+  eq(await count(await st(a).then(() => b), '[data-anchor="deck"].click'), 1, 'P1 can still take their turn');
+});
+
+scenario('stacked power cards: one player matches two in a row, including on their own turn', async (t) => {
+  const [a, b] = await setup(t, 2);
+  // P1 moves first (P0 dealt). P1 holds two Queens, the top is a Queen.
+  await rig(a, { hands: { 0: ['6C', '7C', '8C', '9C'], 1: ['QD', 'QH', 'AC', 'AD'] }, discard: ['QS'], next: ['5H', '2S'] });
+  await readyAll([a, b]);
+  await until(b, () => S.turn === 1 && S.phase === 'draw');
+  for (const si of [0, 1]) {
+    await tap(b, '#matchBtn'); await tap(b, `[data-anchor="p:1:${si}"].click`);
+    await until(b, () => S.pending && S.pending.power === 'Q', null, 3000, `queen ${si} pending`);
+    await tap(b, `[data-anchor="p:0:${si}"].click`);
+    await until(b, () => !S.pending, null, 3000, `queen ${si} used`);
+  }
+  await rig(a, { discard: ['AS'] });
+  for (const si of [2, 3]) {
+    await tap(b, '#matchBtn'); await tap(b, `[data-anchor="p:1:${si}"].click`);
+    await until(b, () => S.pending && S.pending.power === 'A', null, 3000, `ace ${si} pending`);
+    await tap(b, '[data-anchor="p:0:0"].click');
+    await until(b, () => !S.pending, null, 3000, `ace ${si} used`);
+  }
+  const s = await st(b);
+  eq([s.turn, s.phase, s.players[0].hand.length, s.players[1].hand.filter(Boolean).length], [1, 'draw', 6, 0], 'P1 still to draw; P0 got two cards; P1 emptied their hand');
+  await tap(b, '[data-anchor="deck"].click');
+  await until(b, () => S.phase === 'decide', null, 3000, 'P1 can still draw');
+  eq(await count(b, '.mine .card.click'), 4, 'with an empty hand, every empty slot can take the drawn card');
+  await tap(b, '[data-anchor="p:1:2"].click');
+  await until(a, () => S.turn === 0 && S.phase === 'draw' && S.players[1].hand[2] === 'X', null, 3000, 'the drawn card fills the empty slot and the turn passes');
+});
+
 /* ---------- runner ---------- */
 (async () => {
   browser = await chromium.launch();
