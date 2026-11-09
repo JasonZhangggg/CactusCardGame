@@ -244,7 +244,7 @@ scenario('take from discard then swap', async (t) => {
 
 scenario('Jack power swaps exactly the two chosen cards', async (t) => {
   const [a, b] = await setup(t, 2);
-  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['JC', '2C', '3C', '4C'] }, discard: ['10H'], next: ['9H', 'KH'] });
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['JC', '2C', '3C', '4C'] }, discard: ['10H'], next: ['9H', 'KH', '2D'] });
   await readyAll([a, b]);
   await drawSwap(b, 0);
   await until(b, () => S.phase === 'power' && S.power === 'J', null, 3000, 'jack power');
@@ -256,7 +256,7 @@ scenario('Jack power swaps exactly the two chosen cards', async (t) => {
   await cactus(a);
   await drawSwap(b, 0); // KH replaces the 9H drawn earlier, round ends
   await until(a, () => S.status === 'roundEnd', null, 4000, 'round end');
-  eq(await handFaces(a, 0), ['5D', '4C', '7D', '8D'], 'P0 hand after Jack');
+  eq(await handFaces(a, 0), ['5D', '4C', '7D', '8D', '2D'], 'P0 hand after Jack, plus the 2D Cactus penalty (24 vs 11)');
   eq(await handFaces(a, 1), ['KH', '2C', '3C', '6D'], 'P1 hand after Jack');
 });
 
@@ -297,16 +297,16 @@ scenario('Ace makes the target draw exactly one card', async (t) => {
   eq(s.deckCount, before - 1, 'exactly one card left the deck');
   eq(s.players[1].hand.length, 4, 'actor hand unchanged');
   await cactus(a);
-  await rig(a, { next: ['KD'] });
+  await rig(a, { next: ['KD', '2H'] });
   await drawSwap(b, 1);
   await until(a, () => S.status === 'roundEnd', null, 4000, 'round end');
-  eq(await handFaces(a, 0), ['5D', '6D', '7D', '8D', '3S'], 'penalty card added at the end');
+  eq((await handFaces(a, 0)).slice(0, 5), ['5D', '6D', '7D', '8D', '3S'], 'Ace card added at the end');
 });
 
 scenario('Cactus caller cannot be targeted by Jack or Ace; 3-player Cactus flow', async (t) => {
   const ps = await setup(t, 3);
   const [a, b, c] = ps;
-  await rig(a, { hands: { 0: ['AH', '2S', '3S', '4S'], 1: ['5H', '6H', '7H', '8H'], 2: ['JC', '2C', '3C', '4C'] }, discard: ['10H'], next: ['9H', '9S', 'KS'] });
+  await rig(a, { hands: { 0: ['AH', '2S', '3S', '4S'], 1: ['5H', '6H', '7H', '8H'], 2: ['JC', '2C', '3C', '4C'] }, discard: ['10H'], next: ['9H', '9S', 'KS', 'QD'] });
   await readyAll(ps);
   await cactus(b);
   for (const p of ps) await until(p, () => S.cactusBy === 1 && S.turn === 2, null, 3000, 'cactus by P1, P2 to play');
@@ -329,8 +329,8 @@ scenario('Cactus caller cannot be targeted by Jack or Ace; 3-player Cactus flow'
   await tap(a, '[data-anchor="p:2:0"].click');
   for (const p of ps) await until(p, () => S.status === 'roundEnd', null, 4000, 'round ends after everyone else had a turn');
   const s = await st(a);
-  eq(s.players.map((p) => p.hand.length), [4, 4, 5], 'hand sizes');
-  eq(s.players[1].hand, ['5H', '6H', '7H', '8H'], 'caller hand untouched');
+  eq(s.players.map((p) => p.hand.length), [4, 5, 5], 'hand sizes (caller beaten 26 vs 18, so +1)');
+  eq(s.players[1].hand, ['5H', '6H', '7H', '8H', 'QD'], 'caller hand untouched by Jack and Ace, then the QD Cactus penalty');
   eq(s.players[0].hand, ['9S', '2C', '3S', '4S'], 'P0 after Jack + swap');
   eq(s.players[2].hand, ['9H', '2S', '3C', '4C', 'KS'], 'P2 after Jack + Ace');
 });
@@ -394,7 +394,7 @@ scenario('wrong match: penalty at end, positions kept, card shown face-up to oth
 
 scenario('scoring exactness (Joker -1, red K 0) and totals across two rounds', async (t) => {
   const [a, b] = await setup(t, 2, { mobile: [1] });
-  await rig(a, { hands: { 0: ['*R', 'KH', 'AS', '10C'], 1: ['JD', 'QS', 'KS', '2H'] }, discard: ['8H'], next: ['3D'] });
+  await rig(a, { hands: { 0: ['*R', 'KH', 'AS', '10C'], 1: ['JD', 'QS', 'KS', '2H'] }, discard: ['8H'], next: ['3D', '5S'] });
   await readyAll([a, b]);
   await cactus(b);
   eq(await count(a, '.banner'), 1, 'Cactus banner shown');
@@ -403,15 +403,17 @@ scenario('scoring exactness (Joker -1, red K 0) and totals across two rounds', a
   await drawSwap(a, 3);
   for (const p of [a, b]) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
   let s = await st(a);
-  eq(s.last.scores, [3, 32], 'round 1 scores (-1+0+1+3, 10+10+10+2)');
+  eq(s.last.scores, [3, 37], 'round 1 scores (-1+0+1+3; caller 10+10+10+2 plus the 5S Cactus penalty)');
+  eq(s.last.penalty, '5S', 'beaten Cactus caller drew the penalty card');
+  eq(await handFaces(a, 1), ['JD', 'QS', 'KS', '2H', '5S'], 'penalty card is added to the caller and shown');
   eq(s.last.winners, [0], 'round 1 winner');
   const rows = await a.page.locator('.results .rrow').evaluateAll((rs) => rs.map((r) => [r.querySelector('.nm').textContent.trim(), r.querySelector('.pts').textContent, r.querySelector('.tot').textContent]));
-  eq(rows, [['P0', '3', '3 total'], ['P1 Cactus', '32', '32 total']], 'results table');
+  eq(rows, [['P0', '3', '3 total'], ['P1 Cactus +5♠ penalty', '37', '37 total']], 'results table');
   eq(await handFaces(b, 0), ['*R', 'KH', 'AS', '3D'], 'all hands revealed to everyone');
   await tap(a, '[data-peek="0"]');
   await tap(a, '#startBtn');
   await until(a, () => S.status === 'peek' && S.round === 2, null, 4000, 'round 2');
-  await rig(a, { hands: { 0: ['*B', 'KD', '2S', '2D'], 1: ['AH', 'AD', 'AC', '*R'] }, discard: ['8H'], next: ['KH'] });
+  await rig(a, { hands: { 0: ['*B', 'KD', '2S', '2D'], 1: ['AH', 'AD', 'AC', '*R'] }, discard: ['8H'], next: ['KH', 'KD'] });
   await readyAll([a, b]);
   eq((await st(a)).turn, 1, 'round 2: player after the winner starts');
   await cactus(b);
@@ -419,9 +421,9 @@ scenario('scoring exactness (Joker -1, red K 0) and totals across two rounds', a
   for (const p of [a, b]) await until(p, () => S.status === 'roundEnd' && S.round === 2, null, 4000, 'round 2 end');
   s = await st(b);
   eq(s.last.scores, [1, 2], 'round 2 scores');
-  eq(s.players.map((p) => p.total), [4, 34], 'totals');
+  eq(s.players.map((p) => p.total), [4, 39], 'totals');
   const board = await b.page.locator('.board .brow').evaluateAll((rs) => rs.map((r) => [r.querySelector('.nm').textContent, r.querySelector('.tot').textContent]));
-  eq(board, [['P0', '4'], ['P1', '34']], 'scoreboard');
+  eq(board, [['P0', '4'], ['P1', '39']], 'scoreboard');
 });
 
 async function playToEnd(a, b, hands, next = ['KD']) {
@@ -707,6 +709,26 @@ scenario('stacked power cards: one player matches two in a row, including on the
   eq(await count(b, '.mine .card.click'), 4, 'with an empty hand, every empty slot can take the drawn card');
   await tap(b, '[data-anchor="p:1:2"].click');
   await until(a, () => S.turn === 0 && S.phase === 'draw' && S.players[1].hand[2] === 'X', null, 3000, 'the drawn card fills the empty slot and the turn passes');
+});
+
+scenario('Cactus caller with the lowest or tied-lowest total draws no penalty', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: { 0: ['5C', '5D', '5H', '5S'], 1: ['AH', 'AD', '2C', '3C'] }, discard: ['8H'], next: ['9C', '9D'] });
+  await readyAll([a, b]);
+  await cactus(b);
+  await drawSwap(a, 0);
+  for (const p of [a, b]) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
+  let s = await st(a);
+  eq([s.last.scores, s.last.penalty, s.players[1].hand.length], [[24, 7], null, 4], 'lowest caller: no penalty card');
+  await tap(b, '#startBtn');
+  await until(a, () => S.status === 'peek' && S.round === 2, null, 4000, 'round 2');
+  await rig(a, { hands: { 0: ['2C', '2D', '3C', '3D'], 1: ['4C', '6D', '9H', 'KH'] }, discard: ['8H'], next: ['KD', '9C'] });
+  await readyAll([a, b]);
+  await cactus(a);
+  await drawSwap(b, 2);
+  for (const p of [a, b]) await until(p, () => S.status === 'roundEnd' && S.round === 2, null, 4000, 'round 2 end');
+  s = await st(a);
+  eq([s.last.scores, s.last.penalty, s.players[0].hand.length], [[10, 10], null, 4], 'tied-lowest caller: no penalty card');
 });
 
 /* ---------- runner ---------- */

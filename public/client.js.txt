@@ -96,7 +96,7 @@ function rulesHtml(open=false){ return `
     <li>The card you swap out goes on the discard pile. If it's a <b>Jack</b>, you blind-swap any two cards. A <b>Queen</b> lets you peek at any one card. An <b>Ace</b> makes another player draw a card.</li>
     <li>Points: Joker −1, red King 0, Ace 1, 2–10 face value, Jack, Queen and black King 10.</li>
     <li><b>Match</b> any time: throw one of your cards onto a discard of the same rank. Guess wrong and you take a penalty card. Matching a Jack, Queen or Ace lets you use its power. If someone is already using a power, yours waits in line until theirs is done.</li>
-    <li>Think you're lowest? Call <b>Cactus</b> instead of drawing. Everyone else gets one last turn, then hands are scored.</li>
+    <li>Think you're lowest? Call <b>Cactus</b> at the start of your turn instead of drawing. Your cards are locked: nobody's Jack or Ace can touch them. Everyone else gets one last turn, then hands are scored. If someone beats your total, you draw one extra card and it counts.</li>
   </ul>
   <div class="values">${['*R','KH','AS','7D','10C','JH','QS','KS'].map(c => cardHtml(c,{pts:true})).join('')}</div>
   </details>`; }
@@ -310,7 +310,7 @@ function render(){
     const chooserName = esc(S.players[S.chooserIdx]?.name || 'The host');
     results = `<div class="glass results">
       <h2>${wn} win${S.last.winners.length>1?'':'s'}</h2>
-      <div class="rows">${order.map(i=>`<div class="rrow ${S.last.winners.includes(i)?'win':''}">${avatar(i,S.players[i].name)}<span class="nm">${esc(S.players[i].name)}${S.last.cactusBy===i?' <span class="tag bloom">Cactus</span>':''}</span><span class="pts">${S.last.scores[i]}</span><span class="tot">${S.players[i].total} total</span></div>`).join('')}</div>
+      <div class="rows">${order.map(i=>`<div class="rrow ${S.last.winners.includes(i)?'win':''}">${avatar(i,S.players[i].name)}<span class="nm">${esc(S.players[i].name)}${S.last.cactusBy===i?' <span class="tag bloom">Cactus</span>':''}${S.last.cactusBy===i && S.last.penalty?` <span class="tag">+${pretty(S.last.penalty)} penalty</span>`:''}</span><span class="pts">${S.last.scores[i]}</span><span class="tot">${S.players[i].total} total</span></div>`).join('')}</div>
       ${peekPicker(canDeal)}
       ${canDeal?`<button class="btn primary" id="startBtn">Deal round ${S.round+1}</button>`:`<p class="muted" style="margin:0;text-align:center">${chooserName} won, so they pick how many cards everyone peeks at and deal.</p>`}
     </div>`;
@@ -425,6 +425,7 @@ function animate(before){
       else slapBack(fx.card, q(slot), q('discard'));
     }
     if (fx.kind === 'ace') toast(fx.who === S.you ? `${S.players[fx.by]?.name} played an Ace. You draw a card.` : `${S.players[fx.by]?.name} made ${S.players[fx.who]?.name} draw a card.`, fx.who === S.you ? 'warn' : '');
+    if (fx.kind === 'cactusPenalty') toast(`${S.players[fx.who]?.name} called Cactus without the lowest total and draws a penalty card.`, fx.who === S.you ? 'warn' : '');
     if (fx.kind === 'cactus') banner('Cactus!', `${S.players[fx.who]?.name || 'Someone'} called it. One more turn each.`);
     if (fx.kind === 'match' && fx.who !== S.you) toast(fx.ok ? `${S.players[fx.who]?.name} matched a ${pretty(fx.card)}${POWER_NAME[rank(fx.card)] ? ' and gets to use it' : ''}!` : `${S.players[fx.who]?.name}'s ${pretty(fx.card)} didn't match. Penalty card.`, fx.ok ? 'bloom' : '');
     if (fx.kind === 'match' && fx.who === S.you && !fx.ok) toast(`No match. Your ${pretty(fx.card)} stays and you take a penalty card.`, 'warn');

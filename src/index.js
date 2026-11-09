@@ -50,11 +50,25 @@ function deal(s) {
   log(s, `Round ${s.round}: dealt. Peek at ${s.peekCount} card${s.peekCount === 1 ? "" : "s"}.`);
 }
 function endRound(s) {
+  const c = s.cactusBy;
+  let penalty = null;
+  // A Cactus caller beaten by someone's lower total draws one extra card, which counts.
+  if (c !== null && s.players[c]) {
+    const callerScore = handScore(s.players[c].hand);
+    const beaten = s.players.some((p, i) => i !== c && handScore(p.hand) < callerScore);
+    if (beaten && ensureDeck(s)) {
+      const hand = s.players[c].hand;
+      penalty = s.deck.pop();
+      hand.push(penalty);
+      fx(s, [{ from: "deck", to: `p:${c}:${hand.length - 1}` }], "cactusPenalty", { who: c, card: penalty });
+      log(s, `${nm(s, c)} called Cactus but didn't have the lowest total, so they draw a ${pretty(penalty)}.`);
+    }
+  }
   const scores = s.players.map((p) => handScore(p.hand));
   const best = Math.min(...scores);
   const winners = s.players.map((p, i) => i).filter((i) => scores[i] === best);
   s.players.forEach((p, i) => (p.total += scores[i]));
-  s.last = { scores, winners, cactusBy: s.cactusBy };
+  s.last = { scores, winners, cactusBy: c, penalty };
   s.chooserId = s.players[winners[0]].id;
   s.status = "roundEnd";
   s.queue = [];
