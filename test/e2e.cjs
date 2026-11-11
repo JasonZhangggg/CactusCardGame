@@ -201,7 +201,7 @@ async function closeAndExpectAway(t, host, gone, idx) {
 
 /* ---------- scenarios ---------- */
 const scenarios = [];
-const scenario = (name, fn) => scenarios.push({ name, fn });
+const scenario = (name, fn, timeout = 90000) => scenarios.push({ name, fn, timeout });
 
 scenario('create table, join via link and via code (iPhone)', async (t) => {
   const host = await t.player('host');
@@ -594,24 +594,33 @@ scenario('9 players: two decks, no horizontal overflow at 390px', async (t) => {
   await until(ps[0], () => S.turn === 2, null, 3000, 'turn advances');
 });
 
-scenario('How to play stays open while others act (iPhone)', async (t) => {
+scenario('phone: scores, table talk and How to play live in a sheet; it stays open while others act and marks news', async (t) => {
   const [a, b] = await setup(t, 2, { mobile: [0] });
-  await rig(a, { hands: H4, discard: ['KS'], next: ['5H', '6H'] });
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H', '6H', '7H'] });
   await readyAll([a, b]);
-  await a.page.locator('.side details.rules summary').scrollIntoViewIfNeeded();
+  eq(await a.page.evaluate(() => getComputedStyle(document.querySelector('.side')).visibility), 'hidden', 'the side panels are tucked away during play');
+  await tap(a, '#sideBtn');
+  await until(a, () => document.body.classList.contains('sheet') && document.querySelector('.side').getBoundingClientRect().top >= 0 && getComputedStyle(document.querySelector('.side')).transform === 'none', null, 2000, 'the sheet opens over the table');
   await tap(a, '.side details.rules summary');
   await until(a, () => document.querySelector('.side details.rules').open, null, 2000, 'rules open');
   await drawSwap(b, 0);
   await until(a, () => S.turn === 0, null, 3000, 'P1 acted');
   await sleep(300);
-  eq(await a.page.evaluate(() => document.querySelector('.side details.rules').open), true, 'rules still open after re-render');
-  await tap(b, '#matchBtn'); await tap(b, '#matchBtn'); // more re-renders on P1 only
-  await drawSwap(a, 1);
-  await sleep(300);
+  eq(await a.page.evaluate(() => [document.querySelector('.side details.rules').open, document.body.classList.contains('sheet')]), [true, true], 'rules and sheet still open after a re-render');
+  eq(await a.page.evaluate(() => [document.documentElement.scrollHeight <= innerHeight, document.documentElement.scrollWidth <= innerWidth]), [true, true], 'the page itself never scrolls');
+  await tap(a, '#sheetClose');
+  await until(a, () => !document.body.classList.contains('sheet'), null, 2000, 'closed');
+  await sleep(400);
+  await drawSwap(a, 1); // the table is fully usable again
+  await until(a, () => document.querySelector('#sideBtn').classList.contains('unread'), null, 2000, 'new log lines put a dot on the Scores button');
+  await tap(a, '#sideBtn');
+  await until(a, () => !document.querySelector('#sideBtn').classList.contains('unread'), null, 2000, 'opening clears the dot');
   eq(await a.page.evaluate(() => document.querySelector('.side details.rules').open), true, 'rules still open after my own move');
   await tap(a, '.side details.rules summary');
   await rig(a, { discard: ['QS'] });
   eq(await a.page.evaluate(() => document.querySelector('.side details.rules').open), false, 'closing sticks too');
+  await a.page.keyboard.press('Escape');
+  await until(a, () => !document.body.classList.contains('sheet'), null, 2000, 'Escape closes the sheet');
 });
 
 scenario('deck exhaustion reshuffles the discard pile as soon as the deck empties', async (t) => {
@@ -1090,15 +1099,15 @@ async function noSideways(p, what) {
 }
 // Every card of my hand is fully on screen and above the instruction panel.
 async function handVisible(p, what) {
+  await p.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running'), null, { timeout: 3000, polling: 50 }).catch(() => {});
   const m = await p.page.evaluate(() => {
     const dock = document.querySelector('.dock').getBoundingClientRect();
-    const sticky = getComputedStyle(document.querySelector('.dock')).position === 'sticky';
     const cards = [...document.querySelectorAll('.mine .hand .card')].map((c) => c.getBoundingClientRect());
-    return { n: cards.length, bottom: Math.max(...cards.map((r) => r.bottom)), top: Math.min(...cards.map((r) => r.top)), dockTop: dock.top, sticky, h: innerHeight };
+    return { n: cards.length, bottom: Math.max(...cards.map((r) => r.bottom)), top: Math.min(...cards.map((r) => r.top)), dockTop: dock.top, h: innerHeight };
   });
   assert(m.n > 0, `[${p.label}] ${what}: no hand shown`);
   assert(m.top >= 0 && m.bottom <= m.h, `[${p.label}] ${what}: my hand spans ${Math.round(m.top)}..${Math.round(m.bottom)}px, outside the ${m.h}px screen`);
-  assert(!m.sticky || m.bottom <= m.dockTop, `[${p.label}] ${what}: the instruction panel (top ${Math.round(m.dockTop)}px) covers my hand (bottom ${Math.round(m.bottom)}px)`);
+  assert(m.bottom <= m.dockTop, `[${p.label}] ${what}: the instruction panel (top ${Math.round(m.dockTop)}px) covers my hand (bottom ${Math.round(m.bottom)}px)`);
   return m;
 }
 const W16 = 'W'.repeat(16);
@@ -1160,13 +1169,12 @@ scenario('phone: a big hand stays fully visible above the instruction panel (7 c
   await until(a, () => S.phase === 'decide', null, 3000, 'holding');
   await handVisible(a, '7 cards while I hold a card');
   await fits(a, '7 cards while I hold a card');
-  // Far too many cards to fit: the area scrolls, and the panel goes back in the flow so it covers nothing.
+  // A huge hand still fits the screen: more columns, nothing scrolls.
   await rig(b, { hands: { 0: Array.from({ length: 16 }, () => '2D') } });
   await until(a, () => S.players[0].hand.length === 16, null, 3000, '16 cards');
-  eq(await a.page.evaluate(() => getComputedStyle(document.querySelector('.dock')).position), 'static', 'with a hand too big to fit, the panel does not float over it');
-  await a.page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
-  const m = await a.page.evaluate(() => ({ last: [...document.querySelectorAll('.mine .hand .card')].pop().getBoundingClientRect().bottom, dock: document.querySelector('.dock').getBoundingClientRect().top }));
-  assert(m.last <= m.dock, `scrolled to the end, the last card (${m.last}) is above the panel (${m.dock})`);
+  await sleep(400);
+  await handVisible(a, '16 cards');
+  await fits(a, '16 cards');
 });
 
 scenario('phone 390x844 with 10 players: my whole hand is above the panel', async (t) => {
@@ -1400,6 +1408,86 @@ scenario('an empty discard pile: an outlined slot, nothing to take or match, unt
   await shot(b, 'discard-empty-again');
 });
 
+/* ---------- the game is exactly the screen ---------- */
+const FIT_VIEWS = [[320, 568], [390, 664], [390, 844], [844, 390], [1280, 800]];
+const FIT_HANDS = [4, 7, 12];
+const MIN_TAP = 40;
+const plainHand = (k, off = 0) => Array.from({ length: k }, (_, i) => `${2 + ((i + off) % 9)}${'CDHS'[Math.floor((i + off) / 9) % 4]}`);
+// No document scrolling either way; my hand and the piles fully on screen and clear of the panel; every tappable card big enough;
+// at round end the results and every revealed hand on screen too.
+async function fitCheck(v, what, { piles = true, ended = false, min = MIN_TAP } = {}) {
+  await v.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running'), null, { timeout: 3000, polling: 50 }).catch(() => {});
+  const bad = await v.page.evaluate(({ piles, ended, min }) => {
+    const out = [], d = document.documentElement, dock = document.querySelector('.dock').getBoundingClientRect();
+    const inside = (r) => r.left >= -0.5 && r.top >= -0.5 && r.right <= innerWidth + 0.5 && r.bottom <= innerHeight + 0.5;
+    const underDock = (r) => r.bottom > dock.top + 0.5 && r.top < dock.bottom - 0.5 && r.right > dock.left && r.left < dock.right;
+    if (d.scrollHeight > innerHeight) out.push(`page scrolls down (${d.scrollHeight} > ${innerHeight})`);
+    if (d.scrollWidth > innerWidth) out.push(`page scrolls sideways (${d.scrollWidth} > ${innerWidth})`);
+    const check = (sel, label) => document.querySelectorAll(sel).forEach((el) => {
+      const r = el.getBoundingClientRect(), id = el.dataset.anchor || label;
+      if (!inside(r)) out.push(`${id} off screen (${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)})`);
+      else if (underDock(r)) out.push(`${id} under the panel`);
+    });
+    check('.mine .hand .card', 'my card');
+    if (piles) check('[data-anchor="deck"], [data-anchor="discard"]', 'pile');
+    if (ended) { check('.results', 'results'); check('.seat .card', 'opponent card'); }
+    document.querySelectorAll('.card.click').forEach((el) => { const r = el.getBoundingClientRect(); if (Math.min(r.width, r.height) < min - 0.5) out.push(`${el.dataset.anchor} tappable but only ${Math.round(r.width)}x${Math.round(r.height)}`); });
+    return [...new Set(out)].slice(0, 6);
+  }, { piles, ended, min });
+  eq(bad, [], `[${v.label}] ${what}`);
+}
+for (const n of [2, 4, 6, 10]) scenario(`the game is exactly the screen: ${n} players, hands of ${FIT_HANDS.join('/')} at ${FIT_VIEWS.length} sizes, in peek, play and round end`, async (t) => {
+  const ps = await setup(t, n);
+  const pid = await ps[1].page.evaluate(() => localStorage.getItem('cactus-pid'));
+  // P1's seat, open in one tab per screen size (tabs of one player stay in sync).
+  const views = [];
+  for (const [w, h] of FIT_VIEWS) {
+    const v = await t.player(`P1@${w}x${h}`, { mobile: w < 900, viewport: { width: w, height: h } });
+    await v.ctx.addInitScript((id) => { try { localStorage.setItem('cactus-pid', id); } catch {} }, pid);
+    await v.page.goto(BASE + '#' + ps.code);
+    views.push(v);
+  }
+  for (const v of views) await until(v, () => S && S.you === 1 && S.status === 'peek', null, 8000, 'same seat');
+  const others = Object.fromEntries(ps.map((_, i) => [i, plainHand(4, i)]));
+  const sizes = async (phase, opts) => {
+    for (const k of FIT_HANDS) {
+      await wsSend(ps[0], { type: 'rig', hands: { 1: plainHand(k, 3) } });
+      for (const v of views) {
+        await until(v, (k) => S.players[1].hand.length === k, k, 4000, `${k} cards`);
+        // The known limit: a 12-card hand with 6+ players on a 320x568 screen goes down to 34px wide cards.
+        const min = v.label.endsWith('320x568') && k === 12 && n >= 6 ? 34 : MIN_TAP;
+        await fitCheck(v, `${phase}, ${k} cards`, { ...opts, min });
+        if ((n === 10 && k === 12 && phase !== 'peek') || (n === 2 && k === 4 && v.label.includes('844x390'))) await shot(v, `fit-${n}p-${k}cards-${v.label.split('@')[1]}-${phase}`);
+      }
+    }
+  };
+  await sizes('peek');
+  await rig(ps[0], { hands: others, discard: ['KS'], next: plainHand(12, 20) });
+  for (const p of ps) await wsSend(p, { type: 'ready' });
+  await until(views[0], () => S.status === 'play' && S.turn === 1, null, 4000, 'P1 up');
+  await wsSend(ps[1], { type: 'draw' });
+  await until(views[0], () => S.phase === 'decide', null, 3000, 'P1 holds a card');
+  await sizes('holding a card');
+  // Play the round out: P1 swaps, the next player calls Cactus, everyone else draws and swaps.
+  await wsSend(ps[0], { type: 'rig', hands: { 1: plainHand(4, 3) } });
+  await until(views[0], () => S.players[1].hand.length === 4, null, 3000, 'back to 4');
+  await wsSend(ps[1], { type: 'swap', si: 0 });
+  await until(views[0], () => S.turn !== 1, null, 3000, 'turn passed');
+  await wsSend(ps[(await st(views[0])).turn], { type: 'cactus' });
+  await until(views[0], () => S.cactusBy !== null, null, 3000, 'Cactus called');
+  for (let i = 0; i < n + 2; i++) {
+    const s = await st(views[0]);
+    if (s.status !== 'play') break;
+    await wsSend(ps[s.turn], { type: 'draw' });
+    await until(views[0], () => S.phase === 'decide' || S.status !== 'play', null, 3000, 'drawn');
+    await wsSend(ps[s.turn], { type: 'swap', si: 1 });
+    await until(views[0], (tn) => S.turn !== tn || S.status !== 'play', s.turn, 3000, 'swapped');
+  }
+  for (const v of views) await until(v, () => S.status === 'roundEnd', null, 4000, 'round end');
+  await sleep(1900); // past the Cactus banner
+  await sizes('round end', { piles: false, ended: true });
+}, 180000);
+
 /* ---------- nudge: real clients, real server, real socket ---------- */
 // Text of the Nudge button as the player sees it, or null when there is none.
 const nudgeLabel = (p) => p.page.evaluate(() => document.querySelector('#nudgeBtn span')?.textContent.trim() ?? null);
@@ -1543,7 +1631,7 @@ scenario('nudge with reduced motion: the toast still shows and nothing is left m
     const t = new T(sc.name);
     let err = null;
     try {
-      await Promise.race([sc.fn(t), sleep(90000).then(() => { throw new Fail('scenario timed out (90s)'); })]);
+      await Promise.race([sc.fn(t), sleep(sc.timeout).then(() => { throw new Fail(`scenario timed out (${sc.timeout / 1000}s)`); })]);
     } catch (e) { err = e instanceof Fail ? e.message : `exception: ${e.stack || e}`; }
     await sleep(200);
     const msgs = [...(err ? [err] : []), ...t.soft, ...[...new Set(t.errors)].slice(0, 5)];
