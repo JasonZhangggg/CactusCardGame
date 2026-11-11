@@ -1118,6 +1118,94 @@ scenario('nudge with reduced motion: the toast still shows and nothing is left m
   eq(await b.page.evaluate(() => [...document.querySelectorAll('.dock, .mine .hand, [data-who]')].filter((e) => e.style.transform).length), 0, 'nothing is left displaced');
 });
 
+/* ---------- a power card played, then a second one matched onto it by the same player ---------- */
+// P1 (the turn player) holds two cards of one power rank. Swapping the first out starts their own power; they
+// then match the second onto the pile, which queues a second power for them. Both must be usable, back to back.
+// order 'before': match while the first power is still pending. 'after': use the first power, then match.
+// reuse: for Queen/Ace/drag-Jack, aim the second use at exactly the same target as the first.
+const timeline = [];
+async function stackedPowers(t, { power, how = 'tap', order = 'before', cactusFirst = false, reuse = false }) {
+  const [a, b] = await setup(t, 2);
+  const mk = (r) => [r + 'C', r + 'D'];
+  const [X, Y] = mk(power);
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: [X, Y, '7C', '8C'] }, discard: ['10H'], next: ['5H', '9S', '4H'] });
+  await readyAll([a, b]);
+  if (cactusFirst) { // P1 deals first, so P1 calls Cactus and P0 gets the last turn instead
+    throw new Fail('use swapped roles');
+  }
+  const mark = (what) => timeline.push(`${t.name}: ${what}`);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(b, () => S.phase === 'decide', null, 3000, 'P1 holds a card');
+  await tap(b, '[data-anchor="p:1:0"].click');
+  await until(b, (x) => S.phase === 'power' && S.power === x, power, 3000, 'own power pending');
+  const doMatch = async () => {
+    await tap(b, '#matchBtn');
+    await tap(b, '[data-anchor="p:1:1"].click');
+    await until(b, () => S.discardTop && S.powers.some((p) => !p.own) , null, 3000, 'second power queued');
+  };
+  // One use of the power at the front of the line. Returns once the server has accepted it.
+  const use = async (n) => {
+    const before = (await st(b)).powers.length;
+    const t0 = Date.now();
+    const target = power === 'Q' ? (reuse || n === 1 ? 'p:0:2' : 'p:0:3') : 'p:0:0';
+    if (power === 'J') {
+      if (how === 'drag') await drag(b, '[data-anchor="p:0:0"].click', '[data-anchor="p:0:1"].click');
+      else { await tap(b, '[data-anchor="p:0:0"].click'); await tap(b, '[data-anchor="p:0:1"].click'); }
+    } else await tap(b, `[data-anchor="${target}"].click`);
+    return { t0, before };
+  };
+  const server = async () => { const s = await st(b); return `powers=${JSON.stringify(s.powers)} turn=${s.turn} phase=${s.phase}`; };
+  if (order === 'before') await doMatch();
+  mark(`before first use: ${await server()}`);
+  const u1 = await use(1);
+  await until(b, (n) => S.powers.length < n, u1.before, 3000, 'first use accepted');
+  mark(`first use accepted after ${Date.now() - u1.t0}ms: ${await server()}`);
+  if (order === 'after') {
+    await doMatch();
+    mark(`matched after first use: ${await server()}`);
+  }
+  await until(b, () => S.powers.length === 1 && !S.powers[0].own && S.powers[0].who === 1, null, 3000, 'second power is the only one left');
+  if (power === 'Q') await tap(b, '.reveal'); // the peeked card is shown full screen until tapped away
+  const offered = await b.page.evaluate(() => ({ title: document.querySelector('.prompt')?.textContent, clickable: document.querySelectorAll('[data-anchor^="p:"].click').length, pending: !!pending }));
+  mark(`second power on offer: ${JSON.stringify(offered)}`);
+  assert(offered.clickable > 0, `the second ${power} is not offered: ${JSON.stringify(offered)}`);
+  assert(/from your match/.test(offered.title), `prompt does not say it is from the match: ${offered.title}`);
+  t.check(!offered.pending, `the page is still holding the first move in flight (pending) when the second power is on offer`);
+  const u2 = await use(2);
+  let ok = true;
+  await until(b, () => S.powers.length === 0, null, 1500, 'second use accepted within 1.5s').catch(() => { ok = false; });
+  mark(`second use ${ok ? 'accepted after ' + (Date.now() - u2.t0) + 'ms' : 'NOT accepted in 1.5s'}: ${await server()}`);
+  assert(ok, `second ${power} not accepted within 1.5s of tapping (page still locked?): ${timeline.slice(-4).join(' ; ')}`);
+  eq((await st(b)).turn, 0, 'then the next player draws');
+}
+const stackVariants = [
+  ['J', 'tap', 'before'], ['J', 'drag', 'before', true], ['J', 'tap', 'after'], ['J', 'drag', 'after', true],
+  ['Q', 'tap', 'before', true], ['Q', 'tap', 'before', false], ['A', 'tap', 'before', true], ['A', 'tap', 'after', true],
+];
+for (const [power, how, order, reuse] of stackVariants)
+  scenario(`own ${power} then a matched ${power} by the same player: both usable (${how}, matched ${order}${reuse ? ', same target' : ''})`, (t) => stackedPowers(t, { power, how, order, reuse }));
+
+scenario('Cactus last turn: a matched Jack still queued when the round ends is dropped (open rule question)', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['JC', 'JD', '7C', '8C'] }, discard: ['10H'], next: ['5H', '9S', '4H'] });
+  await readyAll([a, b]);
+  await tap(b, '[data-anchor="deck"].click'); await until(b, () => S.phase === 'decide');
+  await tap(b, '[data-anchor="p:1:2"].click'); // 7C out, no power
+  await until(a, () => S.turn === 0 && S.phase === 'draw', null, 3000, 'P0 to play');
+  await cactus(a);
+  await tap(b, '[data-anchor="deck"].click'); await until(b, () => S.phase === 'decide');
+  await tap(b, '[data-anchor="p:1:0"].click');
+  await until(b, () => S.phase === 'power' && S.power === 'J', null, 3000, 'own Jack on the last turn');
+  await tap(b, '#matchBtn'); await tap(b, '[data-anchor="p:1:1"].click');
+  await until(b, () => S.powers.length === 2, null, 3000, 'second Jack queued');
+  await tap(b, '[data-anchor="p:1:2"].click'); await tap(b, '[data-anchor="p:1:3"].click');
+  await until(b, () => S.powers.length < 2, null, 3000, 'first swap done');
+  const s = await st(b);
+  timeline.push(`cactus last turn after the first swap: status=${s.status} powers=${JSON.stringify(s.powers)} turn=${s.turn}`);
+  // Open rule question, pinned as today's behavior: the round ends and the queued matched Jack is dropped.
+  eq([s.status, s.powers.length], ['roundEnd', 0], 'last-turn end with a matched Jack still queued')
+});
+
 /* ---------- runner ---------- */
 (async () => {
   browser = await chromium.launch();

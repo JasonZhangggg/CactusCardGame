@@ -284,7 +284,7 @@ function fire(key, msg, el, ghost = null) {
   if (pending || !online) return false;
   if (ui.cactusAsk) cancelCactus(true);
   if (!send(msg)) return false;
-  pending = { key, json: JSON.stringify(msg), el, ghost, timer: setTimeout(() => { clearPending(false); if (S) render(); }, 3500) };
+  pending = { key, json: JSON.stringify(msg), line: JSON.stringify(S.powers), el, ghost, timer: setTimeout(() => { clearPending(false); if (S) render(); }, 3500) };
   el?.classList.add('sent');
   document.body.classList.add('busy');
   return true;
@@ -296,7 +296,8 @@ function settlePending() {
   L = legal();
   const a = actionFor(pending.key);
   const fx = S.fx, aboutMe = fx && fx.n !== lastFx && (fx.who === S.you || fx.by === S.you);
-  if (!a || !a.msg || JSON.stringify(a.msg) !== pending.json || aboutMe) clearPending(true);
+  // A queued power repeats the identical move, so a changed power line also answers it.
+  if (!a || !a.msg || JSON.stringify(a.msg) !== pending.json || aboutMe || JSON.stringify(S.powers) !== pending.line) clearPending(true);
 }
 function clearPending(answered) {
   if (!pending) return;
