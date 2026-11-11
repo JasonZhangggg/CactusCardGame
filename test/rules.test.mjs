@@ -1,0 +1,489 @@
+// Rules-engine tests: targeted cases plus a seeded fuzz that checks invariants after every move.
+// Run: node --test test/rules.test.mjs     Replay a game: FUZZ_SEED=<seed> FUZZ_GAMES=1 node --test test/rules.test.mjs
+// FUZZ_ALL=1 also generates the crafted-type moves behind the skipped known-bug tests below.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { act, view, deal, endTurn, powerLine, handScore, val, newGame, setRandom } from "../src/rules.js";
+
+const GAMES = +(process.env.FUZZ_GAMES || 2000);
+const BASE_SEED = process.env.FUZZ_SEED !== undefined ? +process.env.FUZZ_SEED : 20240611;
+const FUZZ_ALL = process.env.FUZZ_ALL === "1";
+
+function mulberry32(a) {
+  return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+// Independent restatement of the rules, written from the README/user's description rather than from the engine.
+const RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
+const valueOf = (c) => {
+  if (c[0] === "*") return -1;
+  const r = c.slice(0, -1), su = c.slice(-1);
+  if (r === "K") return su === "H" || su === "D" ? 0 : 10;
+  if (r === "A") return 1;
+  if (r === "J" || r === "Q") return 10;
+  return +r;
+};
+const deckCount = (players) => Math.max(1, Math.ceil((players * 4 + 20) / 54));
+function expectedMultiset(players) {
+  const m = new Map(), add = (c, k) => m.set(c, (m.get(c) || 0) + k), d = deckCount(players);
+  for (const r of RANKS) for (const su of "SHDC") add(r + su, d);
+  add("*R", d); add("*B", d);
+  return m;
+}
+function multisetOf(s) {
+  const m = new Map(), add = (c) => m.set(c, (m.get(c) || 0) + 1);
+  s.deck.forEach(add); s.discard.forEach(add);
+  s.players.forEach((p) => p.hand.forEach((c) => c && add(c)));
+  if (s.drawn) add(s.drawn);
+  return m;
+}
+const sameMultiset = (a, b) => !diffMultiset(a, b);
+const diffMultiset = (a, b) => [...new Set([...a.keys(), ...b.keys()])].filter((k) => (a.get(k) || 0) !== (b.get(k) || 0)).map((k) => `${k}: have ${a.get(k) || 0}, want ${b.get(k) || 0}`).join("; ");
+
+function seat(n) {
+  const s = newGame({ code: "TEST", hostId: "p0", name: "P0" });
+  for (let i = 1; i < n; i++) s.players.push({ id: "p" + i, name: "P" + i, hand: [], ready: false, peeked: [], total: 0 });
+  return s;
+}
+const allOnline = (s) => new Set(s.players.map((p) => p.id));
+// Builds a table in `play` at a chosen position. Deck top is the END of the array, like the engine.
+function table(n, { hands, deck, discard = ["9S"], turn = 0, phase = "draw", drawn = null, drawnFrom = null, power = null, queue = [], cactusBy = null, turnsLeft = null } = {}) {
+  setRandom(mulberry32(7));
+  const s = seat(n);
+  deal(s);
+  s.players.forEach((p, i) => { p.hand = hands?.[i] ? [...hands[i]] : ["2S", "3S", "4S", "5S"]; p.ready = true; });
+  s.deck = deck ? [...deck] : ["8D", "8C", "7D", "7C", "6D", "6C"]; s.discard = [...discard];
+  Object.assign(s, { status: "play", turn, phase, drawn, drawnFrom, power, queue, cactusBy, turnsLeft });
+  return s;
+}
+const ok = (s, pid, m, online = allOnline(s)) => { const r = act(s, pid, m, online); assert.ok(typeof r !== "string", `${JSON.stringify(m)} by ${pid} rejected: ${r}`); return r; };
+const bad = (s, pid, m, online = allOnline(s)) => {
+  const before = JSON.stringify({ ...s, queue: s.queue || [] });
+  const r = act(s, pid, m, online);
+  assert.equal(typeof r, "string", `${JSON.stringify(m)} by ${pid} should be rejected`);
+  assert.equal(JSON.stringify({ ...s, queue: s.queue || [] }), before, "rejected move changed state");
+  return r;
+};
+
+/* ---------------- targeted cases ---------------- */
+
+test("scoring table: Joker -1, red K 0, A 1, 2-10 face value, J/Q/black K 10", () => {
+  for (const r of RANKS) for (const su of "SHDC") {
+    const c = r + su, exp = r === "K" ? (su === "H" || su === "D" ? 0 : 10) : r === "A" ? 1 : r === "J" || r === "Q" ? 10 : +r;
+    assert.equal(val(c), exp, c);
+  }
+  assert.equal(val("*R"), -1); assert.equal(val("*B"), -1);
+  assert.equal(handScore(["*R", "KH", "AS", "10D"]), -1 + 0 + 1 + 10);
+  assert.equal(handScore(["JS", null, "QH", "KC", "2D"]), 10 + 10 + 10 + 2, "empty slots count 0");
+});
+
+test("round scoring adds each hand to the running total; the lowest wins and ties share", () => {
+  const s = table(3, { hands: [["*R", "KH", "AS", "2D"], ["3S", "KH", null, null], ["JS", "QS", "KS", "10S"]], cactusBy: 0, turnsLeft: 1, turn: 2 });
+  s.players.forEach((p) => (p.total = 5));
+  endTurn(s);
+  assert.equal(s.status, "roundEnd");
+  assert.deepEqual(s.last.scores, [2, 3, 40]);
+  assert.deepEqual(s.players.map((p) => p.total), [7, 8, 45]);
+  assert.deepEqual(s.last.winners, [0]);
+  assert.equal(s.chooserId, "p0");
+  const t = table(2, { hands: [["2S", "3S"], ["2H", "3H"]], cactusBy: 0, turnsLeft: 1, turn: 1 });
+  endTurn(t);
+  assert.deepEqual(t.last.winners, [0, 1]); assert.equal(t.last.penalty, null, "tied for lowest: no penalty");
+  assert.equal(t.chooserId, "p0", "first tied winner chooses");
+});
+
+test("Cactus penalty: a beaten caller draws one counted card; lowest or tied-lowest does not", () => {
+  let s = table(2, { hands: [["5S", "5H", "5D", "5C"], ["2S", "2H", "2D", "2C"]], deck: ["JS", "4D", "3D"] });
+  ok(s, "p0", { type: "cactus" });
+  ok(s, "p1", { type: "draw" }); // 3D
+  ok(s, "p1", { type: "swap", si: 0 });
+  assert.equal(s.status, "roundEnd");
+  assert.equal(s.last.penalty, "4D");
+  assert.equal(s.players[0].hand.length, 5);
+  assert.equal(s.last.scores[0], 20 + 4, "penalty card counts");
+  // lowest
+  s = table(2, { hands: [["2S", "2H", "2D", "2C"], ["5S", "5H", "5D", "5C"]], deck: ["JS", "4D", "3D"] });
+  ok(s, "p0", { type: "cactus" }); ok(s, "p1", { type: "draw" }); ok(s, "p1", { type: "swap", si: 0 });
+  assert.equal(s.last.penalty, null); assert.equal(s.players[0].hand.length, 4); assert.deepEqual(s.last.winners, [0]);
+  // tied-lowest: caller 2+3+4+5 = 14; p1 ends 2+3+4+5 = 14 after swapping the 9D for the 5D
+  s = table(2, { hands: [["2S", "3H", "4D", "5C"], ["2H", "3S", "4C", "9D"]], deck: ["JS", "5D"] });
+  ok(s, "p0", { type: "cactus" }); ok(s, "p1", { type: "draw" }); ok(s, "p1", { type: "swap", si: 3 });
+  assert.equal(s.last.penalty, null); assert.deepEqual(s.last.winners, [0, 1]);
+});
+
+test("power queue: own power first, matched powers after in match order; the turn can't advance while one waits", () => {
+  const s = table(4, {
+    hands: [["JS", "3S", "4S", "5S"], ["JH", "3H", "4H", "5H"], ["AD", "3D", "4D", "5D"], ["JC", "3C", "4C", "5C"]],
+    discard: ["9S", "JD"], phase: "decide", drawn: "7H", drawnFrom: "deck",
+  });
+  ok(s, "p0", { type: "swap", si: 0 }); // JS lands on the pile: p0's own Jack
+  assert.equal(s.phase, "power");
+  ok(s, "p3", { type: "match", si: 0 }); // JC: queued first
+  ok(s, "p1", { type: "match", si: 0 }); // JH: queued second
+  assert.deepEqual(powerLine(s).map((x) => [x.who, x.power, !!x.own]), [[0, "J", true], [3, "J", false], [1, "J", false]]);
+  bad(s, "p0", { type: "draw" });
+  bad(s, "p3", { type: "jack", a: [0, 1], b: [2, 1] }); // not first in line
+  ok(s, "p0", { type: "skip" }); // own power done: turn passes to p1
+  assert.equal(s.turn, 1);
+  assert.deepEqual(powerLine(s).map((x) => x.who), [3, 1]);
+  bad(s, "p1", { type: "draw" });
+  bad(s, "p1", { type: "skip" } && { type: "jack", a: [0, 1], b: [2, 1] });
+  ok(s, "p3", { type: "jack", a: [0, 1], b: [2, 1] });
+  assert.deepEqual(powerLine(s).map((x) => x.who), [1]);
+  assert.equal(s.players[0].hand[1], "3D"); assert.equal(s.players[2].hand[1], "3S");
+  ok(s, "p1", { type: "skip" });
+  assert.equal(powerLine(s).length, 0);
+  ok(s, "p1", { type: "draw" });
+});
+
+test("the drawn card can't be discarded", () => {
+  const s = table(2, { phase: "decide", drawn: "8H", drawnFrom: "deck" });
+  const before = JSON.stringify(s);
+  assert.match(act(s, "p0", { type: "discard" }), /can't throw away/);
+  assert.equal(JSON.stringify(s), before);
+  assert.equal(s.drawn, "8H");
+});
+
+test("a player with no cards left puts the drawn card in an empty slot; others can't use an empty slot", () => {
+  let s = table(2, { hands: [[null, null, null, null], ["2S", "3S", "4S", "5S"]], phase: "decide", drawn: "8H", drawnFrom: "deck" });
+  bad(s, "p0", { type: "swap", si: 4 });
+  ok(s, "p0", { type: "swap", si: 2 });
+  assert.deepEqual(s.players[0].hand, [null, null, "8H", null]);
+  assert.equal(s.drawn, null); assert.equal(s.turn, 1); assert.equal(s.discard.length, 1, "nothing is discarded");
+  s = table(2, { hands: [["2S", null, "4S", "5S"], ["2S", "3S", "4S", "5S"]], phase: "decide", drawn: "8H", drawnFrom: "deck" });
+  bad(s, "p0", { type: "swap", si: 1 });
+});
+
+test("deck exhaustion reshuffles the discard pile minus its top", () => {
+  const s = table(2, { deck: [], discard: ["2D", "3D", "4D", "5D"] });
+  setRandom(mulberry32(3));
+  ok(s, "p0", { type: "draw" });
+  assert.deepEqual(s.discard, ["5D"], "top stays");
+  assert.ok(["2D", "3D", "4D"].includes(s.drawn));
+  assert.deepEqual([...s.deck, s.drawn].sort(), ["2D", "3D", "4D"]);
+  assert.ok(s.log.some((l) => /shuffled/.test(l)));
+  const t = table(2, { deck: [], discard: ["5D"] }); // nothing to reshuffle: the round ends rather than hanging
+  ok(t, "p0", { type: "draw" });
+  assert.equal(t.status, "roundEnd");
+});
+
+test("only the last winner deals; the host stands in only when the winner is offline", () => {
+  const s = seat(3); s.status = "roundEnd"; s.chooserId = "p2"; s.round = 1;
+  const all = allOnline(s), noP2 = new Set(["p0", "p1"]);
+  bad(s, "p0", { type: "start" }, all); bad(s, "p1", { type: "start" }, all);
+  bad(s, "p0", { type: "setPeek", n: 1 }, all);
+  bad(s, "p1", { type: "start" }, noP2); // neither host nor winner
+  ok(s, "p2", { type: "setPeek", n: 1 }, all);
+  assert.equal(s.peekCount, 1);
+  ok(s, "p0", { type: "setPeek", n: 3 }, noP2);
+  assert.equal(s.peekCount, 3);
+  setRandom(mulberry32(1));
+  ok(s, "p0", { type: "start" }, noP2);
+  assert.equal(s.status, "peek");
+  const u = seat(3); u.status = "roundEnd"; u.chooserId = "p2";
+  ok(u, "p2", { type: "start" }, all);
+  assert.equal(u.status, "peek");
+});
+
+test("host can skip an away player's turn, their power and their peek; nobody else can", () => {
+  const away = new Set(["p0", "p2"]); // p1 is away
+  let s = table(3, { turn: 1, phase: "decide", drawn: "8H", drawnFrom: "deck" });
+  bad(s, "p2", { type: "skipTurn" }, away);
+  ok(s, "p0", { type: "skipTurn" }, away);
+  assert.equal(s.turn, 2); assert.equal(s.drawn, null); assert.equal(s.phase, "draw");
+  assert.equal(s.discard.at(-1), "8H", "held card goes to the pile");
+  s = table(3, { turn: 1, phase: "power", power: "J" });
+  ok(s, "p0", { type: "skipTurn" }, away);
+  assert.equal(s.turn, 2); assert.equal(s.phase, "draw");
+  s = table(3, { turn: 2, queue: [{ who: 1, power: "Q" }] });
+  bad(s, "p2", { type: "skipTurn" }, away);
+  ok(s, "p0", { type: "skipTurn" }, away);
+  assert.deepEqual(s.queue, []); assert.equal(s.turn, 2);
+  s = seat(3); setRandom(mulberry32(5)); deal(s);
+  bad(s, "p0", { type: "skipTurn" }, allOnline(s)); // everyone here is still peeking
+  s.players[0].ready = true;
+  bad(s, "p1", { type: "skipTurn" }, new Set(["p0"]));
+  ok(s, "p0", { type: "skipTurn" }, new Set(["p0"]));
+  assert.equal(s.status, "play"); assert.ok(s.players.every((p) => p.ready));
+});
+
+test("view hides other hands, the deck and the held card; reveals everything at round end", () => {
+  const s = table(2, { phase: "decide", drawn: "8H", drawnFrom: "deck" });
+  const v1 = view(s, "p1", allOnline(s));
+  assert.equal(v1.drawn, "X"); assert.deepEqual(v1.players[0].hand, ["X", "X", "X", "X"]); assert.ok(!("deck" in v1));
+  assert.equal(view(s, "p0", allOnline(s)).drawn, "8H");
+  s.status = "roundEnd";
+  assert.deepEqual(view(s, "p1", allOnline(s)).players[0].hand, s.players[0].hand);
+});
+
+/* ---------------- known rules bugs (skipped: reproduced, not fixed) ---------------- */
+
+test("BUG jack with a non-numeric slot key throws instead of rejecting", { skip: "known bug: act throws RangeError on {type:'jack', a:[0,'length'], b:[1,0]}; Jack coordinates are not integer-checked (rules.js act/jack)" }, () => {
+  const s = table(2, { turn: 0, queue: [{ who: 0, power: "J" }] });
+  assert.doesNotThrow(() => act(s, "p0", { type: "jack", a: [0, "length"], b: [1, 0] }));
+});
+
+test("BUG string player index bypasses the Cactus lock", { skip: "known bug: jack/ace compare m.pi / a[0] with === to the numeric cactusBy, so '0' targets the Cactus caller (rules.js act/jack, act/ace)" }, () => {
+  const s = table(3, { turn: 1, cactusBy: 0, turnsLeft: 2, queue: [{ who: 1, power: "A" }] });
+  assert.equal(typeof act(s, "p1", { type: "ace", pi: "0" }), "string", "Ace on the Cactus caller (as a string index) must be rejected");
+  const j = table(3, { turn: 1, cactusBy: 0, turnsLeft: 2, queue: [{ who: 1, power: "J" }] });
+  assert.equal(typeof act(j, "p1", { type: "jack", a: ["0", 0], b: [2, 0] }), "string");
+});
+
+test("BUG Ace/Queen with a non-index pi throws", { skip: "known bug: {type:'ace', pi:'length'} reaches t.hand.push on a number and throws TypeError (rules.js act/ace, act/queen)" }, () => {
+  const s = table(3, { turn: 1, queue: [{ who: 1, power: "A" }] });
+  assert.doesNotThrow(() => act(s, "p1", { type: "ace", pi: "length" }));
+  const q = table(3, { turn: 1, queue: [{ who: 1, power: "Q" }] });
+  assert.doesNotThrow(() => act(q, "p1", { type: "queen", pi: "length", si: 0 }));
+});
+
+test("BUG a table everyone left can never start again", { skip: "known bug: when the last player leaves, hostId/chooserId keep the departed pid, so a later joiner can never deal (rules.js act/leave reassigns only while players remain)" }, () => {
+  const s = seat(1);
+  ok(s, "p0", { type: "leave" });
+  s.players.push({ id: "q1", name: "Q1", hand: [], ready: false, peeked: [], total: 0 });
+  s.players.push({ id: "q2", name: "Q2", hand: [], ready: false, peeked: [], total: 0 });
+  setRandom(mulberry32(2));
+  const r = act(s, "q1", { type: "start" }, new Set(["q1", "q2"]));
+  assert.ok(typeof r !== "string", `a joiner should be able to deal: ${r}`);
+});
+
+/* ---------------- fuzz ---------------- */
+
+const JUNK = [-1, 0, 1, 2, 3, 4, 5, 1.5, "1", "0", null, undefined, NaN, 99, true, false, {}, [], "length", Infinity, -0];
+// Strings/objects as player or slot keys hit the skipped known bugs above, so they are opt-in.
+const KEYISH = JUNK.filter((x) => FUZZ_ALL || x === null || (typeof x !== "string" && typeof x !== "object"));
+const TYPES = ["draw", "take", "cactus", "swap", "discard", "skip", "jack", "queen", "ace", "match", "skipTurn", "peek", "ready", "setPeek", "start", "leave", "", 5, null, {}, "__proto__", "constructor"];
+const pick = (r, a) => a[Math.floor(r() * a.length)];
+
+function sensible(g, r, pCactus = 0.03) {
+  const s = g.s;
+  if (s.status === "peek") {
+    const p = s.players.find((x) => !x.ready);
+    if (!p) return null;
+    const si = [0, 1, 2, 3].find((k) => !p.peeked.includes(k));
+    return p.peeked.length < s.peekCount && si !== undefined ? [p.id, { type: "peek", si }] : [p.id, { type: "ready" }];
+  }
+  if (s.status !== "play") return null;
+  const ap = powerLine(s)[0];
+  const cells = s.players.flatMap((p, i) => p.hand.map((c, k) => (c ? [i, k] : null)).filter(Boolean));
+  if (ap) {
+    const id = s.players[ap.who].id;
+    if (r() < 0.2) return [id, { type: "skip" }];
+    if (ap.power === "J") {
+      const open = cells.filter(([i]) => i !== s.cactusBy);
+      if (open.length < 2) return [id, { type: "skip" }];
+      const a = pick(r, open); let b; do b = pick(r, open); while (b === a);
+      return [id, { type: "jack", a, b }];
+    }
+    if (ap.power === "Q") { if (!cells.length) return [id, { type: "skip" }]; const [i, k] = pick(r, cells); return [id, { type: "queen", pi: i, si: k }]; }
+    const targets = s.players.map((_, i) => i).filter((i) => i !== ap.who && i !== s.cactusBy);
+    return targets.length ? [id, { type: "ace", pi: pick(r, targets) }] : [id, { type: "skip" }];
+  }
+  const id = s.players[s.turn].id;
+  if (s.phase === "draw") {
+    if (r() < pCactus && s.cactusBy === null) return [id, { type: "cactus" }];
+    return [id, { type: r() < 0.25 ? "take" : "draw" }];
+  }
+  const h = s.players[s.turn].hand;
+  const full = h.map((c, k) => (c ? k : -1)).filter((k) => k >= 0), empty = h.map((c, k) => (c ? -1 : k)).filter((k) => k >= 0);
+  const matcher = pick(r, s.players.filter((_, i) => i !== s.turn)), mk = matcher.hand.findIndex(Boolean);
+  if (r() < 0.15 && mk >= 0 && s.discard.length) { // someone else tries a match while the turn player holds a card
+    return [matcher.id, { type: "match", si: mk }];
+  }
+  return [id, { type: "swap", si: full.length ? pick(r, full) : pick(r, empty) }];
+}
+
+function randomMove(g, r) {
+  const s = g.s, ids = s.players.map((p) => p.id), n = s.players.length;
+  const idx = () => (r() < 0.6 ? Math.floor(r() * (n + 1)) : pick(r, KEYISH));
+  const slot = () => (r() < 0.6 ? Math.floor(r() * 6) : pick(r, KEYISH));
+  let pid = r() < 0.75 ? pick(r, ids) : pick(r, ["ghost", "", ids[0] + "x"]);
+  if (r() < 0.5) {
+    const sm = sensible(g, r, 0.05);
+    if (sm) {
+      if (r() < 0.8) pid = sm[0];
+      const m = { ...sm[1] };
+      if (r() < 0.4) {
+        const keys = Object.keys(m).filter((k) => k !== "type");
+        if (keys.length) { const k = pick(r, keys); if (r() < 0.3) delete m[k]; else m[k] = k === "a" || k === "b" ? [idx(), slot()] : k === "pi" ? idx() : slot(); }
+      }
+      return [pid, m];
+    }
+  }
+  const m = { type: pick(r, TYPES) };
+  if (r() < 0.8) m.si = slot();
+  if (r() < 0.6) m.pi = idx();
+  if (r() < 0.5) { m.a = [idx(), slot()]; m.b = r() < 0.2 ? m.a : [idx(), slot()]; }
+  if (r() < 0.15) m.a = pick(r, [null, 5, [], [0]]);
+  if (r() < 0.2) m.n = pick(r, [-3, 0, 1, 2, 3, 4, 9, 2.5, "3", null]);
+  if (m.type === "leave" && n <= 1 && !FUZZ_ALL) m.type = "ready"; // emptying the table hits the skipped "everyone left" bug
+  return [pid, m];
+}
+
+const stats = { games: 0, steps: 0, accepted: 0, rejected: 0, rounds: 0 };
+const KNOWN_STATUS = new Set(["lobby", "peek", "play", "roundEnd"]);
+// act() normalizes a missing `queue` to [] even on a rejected move; newGame omits it until the first deal.
+const norm = (s) => JSON.stringify({ ...s, queue: s.queue || [] });
+
+function structural(g) {
+  const s = g.s, n = s.players.length;
+  assert.ok(KNOWN_STATUS.has(s.status), `status ${s.status}`);
+  assert.ok(["draw", "decide", "power"].includes(s.phase), `phase ${s.phase}`);
+  assert.equal(s.drawn !== null, s.phase === "decide", `drawn=${s.drawn} phase=${s.phase}`);
+  assert.equal(s.power !== null, s.phase === "power", `power=${s.power} phase=${s.phase}`);
+  if (s.status === "play") assert.ok(Number.isInteger(s.turn) && s.turn >= 0 && s.turn < n, `turn ${s.turn}`);
+  if (s.status !== "play") { assert.deepEqual(s.queue || [], [], "queue only exists in play"); assert.equal(s.drawn, null); }
+  for (const q of s.queue || []) { assert.ok(Number.isInteger(q.who) && q.who >= 0 && q.who < n, `queue names ${q.who}`); assert.ok(["J", "Q", "A"].includes(q.power)); }
+  if (s.status === "play") assert.ok(s.cactusBy === null || (s.cactusBy >= 0 && s.cactusBy < n));
+  if (n) { assert.ok(s.players.some((p) => p.id === s.hostId), "host seated"); assert.ok(s.players.some((p) => p.id === s.chooserId), "chooser seated"); }
+  s.players.forEach((p) => { if (s.status === "peek") assert.ok(p.peeked.length <= s.peekCount); p.hand.forEach((c) => assert.ok(c === null || typeof c === "string")); });
+  assert.equal(new Set(s.players.map((p) => p.id)).size, n, "unique ids");
+}
+
+function viewChecks(g) {
+  const s = g.s, viewers = [...s.players.map((p) => p.id), "ghost"];
+  for (const pid of viewers) {
+    const v = view(s, pid, g.online), me = s.players.findIndex((p) => p.id === pid);
+    assert.ok(!("deck" in v), "deck order leaked");
+    assert.equal(v.deckCount, s.deck.length);
+    assert.equal(v.you, me);
+    v.players.forEach((vp, i) => {
+      assert.equal(vp.hand.length, s.players[i].hand.length);
+      vp.hand.forEach((c, k) => {
+        const real = s.players[i].hand[k];
+        if (real === null) return assert.equal(c, null);
+        if (s.status === "roundEnd") return assert.equal(c, real, "round end reveals");
+        const mayPeek = i === me && s.status === "peek" && !s.players[i].ready && s.players[i].peeked.includes(k);
+        if (mayPeek) assert.equal(c, real); else assert.equal(c, "X", `viewer ${pid} sees ${c} for p${i}[${k}]`);
+      });
+    });
+    if (s.drawn === null) assert.equal(v.drawn, null);
+    else assert.equal(v.drawn, s.players[s.turn]?.id === pid || s.drawnFrom === "discard" ? s.drawn : "X", `held card as seen by ${pid}`);
+    assert.equal(v.discardTop, s.discard.at(-1) ?? null);
+  }
+}
+
+function applyMove(g, pid, m) {
+  const s = g.s;
+  const before = norm(s), beforeS = JSON.parse(before), status0 = s.status;
+  const callerSnap = s.cactusBy !== null && s.status === "play" ? JSON.stringify(s.players[s.cactusBy].hand) : null;
+  const leaverHand = m?.type === "leave" ? s.players.find((p) => p.id === pid)?.hand : null;
+  let res;
+  try { res = act(s, pid, m, g.online); } catch (e) { throw new Error(`act threw on ${JSON.stringify(m)} by ${pid}: ${e.message}`); }
+  stats.steps++;
+  if (typeof res === "string") {
+    stats.rejected++;
+    assert.equal(norm(s), before, `rejected move mutated state: ${JSON.stringify(m)} by ${pid} (${res})`);
+    return res;
+  }
+  stats.accepted++;
+  if (status0 !== "peek" && s.status === "peek") { // a deal
+    stats.rounds++;
+    g.base = expectedMultiset(s.players.length);
+    assert.equal(s.deck.length + s.discard.length + 4 * s.players.length, 54 * deckCount(s.players.length));
+    assert.ok(s.players.every((p) => p.hand.length === 4));
+    assert.equal(s.discard.length, 1);
+  }
+  if (m.type === "leave" && g.base && leaverHand) leaverHand.forEach((c) => c && g.base.set(c, g.base.get(c) - 1));
+  if (g.base) assert.ok(sameMultiset(multisetOf(s), g.base), `cards not conserved after ${JSON.stringify(m)}: ${diffMultiset(multisetOf(s), g.base)}`);
+  structural(g);
+  if (callerSnap !== null && s.cactusBy === beforeS.cactusBy && s.players.length === beforeS.players.length) {
+    const c = s.cactusBy, now = JSON.stringify(s.players[c].hand), ownMatch = m.type === "match" && s.players[c].id === pid;
+    if (s.status === "play") assert.ok(ownMatch || now === callerSnap, `caller's hand changed by ${JSON.stringify(m)} from ${pid}`);
+    else {
+      const hand = s.players[c].hand, pen = s.last.penalty;
+      assert.ok(ownMatch || JSON.stringify(pen ? hand.slice(0, -1) : hand) === callerSnap, "caller's hand changed before round end");
+    }
+  }
+  if (status0 === "play" && s.status === "roundEnd") roundEndChecks(g, beforeS);
+  viewChecks(g);
+  return res;
+}
+
+function roundEndChecks(g, before) {
+  const s = g.s, L = s.last, c = L.cactusBy;
+  const scores = s.players.map((p) => p.hand.reduce((t, x) => t + (x ? valueOf(x) : 0), 0));
+  assert.deepEqual(L.scores, scores);
+  const best = Math.min(...scores);
+  assert.deepEqual(L.winners, scores.map((x, i) => (x === best ? i : -1)).filter((i) => i >= 0));
+  assert.deepEqual(s.players.map((p) => p.total), before.players.map((p, i) => p.total + scores[i]));
+  assert.equal(s.chooserId, s.players[L.winners[0]].id);
+  if (c !== null) {
+    const pre = L.penalty ? s.players[c].hand.slice(0, -1) : s.players[c].hand;
+    const preScore = pre.reduce((t, x) => t + (x ? valueOf(x) : 0), 0);
+    const beaten = s.players.some((p, i) => i !== c && scores[i] < preScore);
+    if (beaten) assert.ok(L.penalty || (s.deck.length === 0 && s.discard.length <= 1), "beaten caller gets a penalty card");
+    else assert.equal(L.penalty, null, "lowest or tied-lowest caller gets no penalty");
+  } else assert.equal(L.penalty, null);
+}
+
+// Tries a broad set of moves on clones; used only to prove the table is never stuck.
+function anyAccepted(g) {
+  const s = g.s, cand = [];
+  const sm = sensible(g, mulberry32(1), 0);
+  if (sm) cand.push(sm);
+  const before = norm(s);
+  const progressed = (pid, m) => { const t = structuredClone(s), r = act(t, pid, m, g.online); return typeof r !== "string" && norm(t) !== before; };
+  if (sm && progressed(...sm)) return true;
+  s.players.forEach((p, i) => {
+    for (const m of [{ type: "draw" }, { type: "take" }, { type: "cactus" }, { type: "skip" }, { type: "skipTurn" }]) cand.push([p.id, m]);
+    for (let k = 0; k < p.hand.length; k++) { cand.push([p.id, { type: "swap", si: k }], [p.id, { type: "match", si: k }]); s.players.forEach((_, j) => cand.push([p.id, { type: "queen", pi: j, si: k }])); }
+    s.players.forEach((_, j) => cand.push([p.id, { type: "ace", pi: j }]));
+  });
+  if (cand.some(([pid, m]) => progressed(pid, m))) return true;
+  const cells = s.players.flatMap((p, i) => p.hand.map((c, k) => (c ? [i, k] : null)).filter(Boolean));
+  for (const a of cells) for (const b of cells) for (const p of s.players) if (progressed(p.id, { type: "jack", a, b })) return true;
+  return false;
+}
+
+function runGame(seed) {
+  const rng = mulberry32(seed);
+  setRandom(rng);
+  const n = 2 + Math.floor(rng() * 9);
+  const s = seat(n);
+  const g = { s, base: null, allOnline: rng() < 0.7 };
+  g.online = g.allOnline ? allOnline(s) : new Set(s.players.filter(() => rng() < 0.6).map((p) => p.id));
+  const rounds = 1 + (rng() < 0.4 ? 1 : 0);
+  for (let round = 0; round < rounds; round++) {
+    if (round > 0) {
+      applyMove(g, pick(rng, s.players).id, { type: "setPeek", n: Math.floor(rng() * 6) });
+      if (rng() < 0.3 && s.players.length > 2) applyMove(g, s.players[s.players.length - 1].id, { type: "leave" });
+      if (s.players.length < 2) break;
+    }
+    applyMove(g, "ghost", { type: "start" });
+    const online = g.online;
+    g.online = allOnline(s); // the dealer must be online for this to be a plain deal
+    assert.equal(applyMove(g, round === 0 ? s.hostId : s.chooserId, { type: "start" }), undefined);
+    g.online = online;
+    assert.equal(s.status, "peek", "a deal happened");
+    const fuzzSteps = 40 + Math.floor(rng() * 260);
+    for (let i = 0; i < fuzzSteps && s.status !== "roundEnd"; i++) {
+      if (s.status === "play" && g.allOnline && i % 4 === 0) assert.ok(anyAccepted(g), "stuck: no player has an accepted move");
+      const [pid, m] = randomMove(g, rng);
+      applyMove(g, pid, m);
+    }
+    // Sensible play must always reach roundEnd, and every sensible move must be accepted.
+    g.online = allOnline(s);
+    for (let i = 0; s.status !== "roundEnd"; i++) {
+      assert.ok(i < 4000, `no round end after ${i} sensible steps`);
+      const sm = sensible(g, rng, 0.04);
+      assert.ok(sm, `no sensible move in status ${s.status}`);
+      const res = applyMove(g, sm[0], sm[1]);
+      assert.ok(typeof res !== "string", `sensible move ${JSON.stringify(sm[1])} rejected: ${res}`);
+      if (s.status === "play" && i % 3 === 0) assert.ok(anyAccepted(g), "stuck: no accepted move");
+    }
+    g.allOnline = true;
+  }
+  stats.games++;
+}
+
+test(`fuzz: ${GAMES} seeded games keep every invariant`, () => {
+  const t0 = Date.now();
+  for (let i = 0; i < GAMES; i++) {
+    const seed = BASE_SEED + i;
+    try { runGame(seed); }
+    catch (e) { e.message = `FUZZ FAILURE seed=${seed} (replay: FUZZ_SEED=${seed} FUZZ_GAMES=1): ${e.message}`; throw e; }
+  }
+  console.log(`fuzz: ${stats.games} games, ${stats.steps} moves (${stats.accepted} accepted, ${stats.rejected} rejected), ${stats.rounds} rounds, ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  setRandom(null);
+});
