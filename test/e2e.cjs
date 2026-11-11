@@ -1327,8 +1327,12 @@ scenario('a swap never blanks the discard pile, and the card flying to it passes
     };
     requestAnimationFrame(tick);
   });
-  await drawSwap(b, 0);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(b, () => S.phase === 'decide', null, 3000, 'holding');
+  await tap(b, '[data-anchor="p:1:0"].click');
   await until(a, () => S.discardTop === 'JC', null, 3000, 'JC on the pile');
+  await sleep(120);
+  await shot(a, '8-swap-midflight-observer');
   await sleep(900);
   for (const p of [a, b]) {
     const f = await p.page.evaluate(() => window.__frames);
@@ -1337,6 +1341,63 @@ scenario('a swap never blanks the discard pile, and the card flying to it passes
     eq(f.filter((x) => !x.onTop).length, 0, `[${p.label}] frames where the flying card was under something`);
     eq(await p.page.evaluate(() => document.querySelectorAll('.card.under').length), 0, `[${p.label}] the stand-in card is removed after landing`);
   }
+});
+
+// What the discard pile looks like: an outlined empty slot (no blank card behind it) or a card, and whether it is tappable.
+const pileLook = (p) => p.page.evaluate(() => {
+  const d = document.querySelector('[data-anchor="discard"]'), stack = d.parentElement, deck = document.querySelector('[data-anchor="deck"]');
+  return {
+    face: d.dataset.face, slot: d.classList.contains('empty') && getComputedStyle(d).borderStyle === 'dashed',
+    blankBehind: getComputedStyle(stack, '::before').display !== 'none', tappable: d.classList.contains('click'),
+    sameSize: Math.abs(d.offsetWidth - deck.offsetWidth) < 1 && Math.abs(d.offsetHeight - deck.offsetHeight) < 1,
+    label: document.querySelector('.pile-label.disc').textContent,
+  };
+});
+scenario('an empty discard pile: an outlined slot, nothing to take or match, until the first card lands', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await wsSend(a, { type: 'rig', hands: H4, discard: [], next: ['5H', '9D'] });
+  for (const p of [a, b]) await until(p, () => S.discardTop === null, null, 3000, 'an empty pile');
+  await readyAll([a, b]);
+  for (const p of [a, b]) {
+    eq(await pileLook(p), { face: '', slot: true, blankBehind: false, tappable: false, sameSize: true, label: 'Discard' }, `[${p.label}] the empty pile`);
+    eq(await count(p, '#matchBtn'), 0, `[${p.label}] no Match button with nothing to match`);
+    assert(!/Have a|match/i.test(await p.page.textContent('.prompt')), `[${p.label}] no match hint: ${await p.page.textContent('.prompt')}`);
+  }
+  const hint = await b.page.textContent('.prompt');
+  assert(/draw/i.test(hint) && !/discard|take/i.test(hint), `the first player is told to draw only: ${hint}`);
+  eq(await count(b, '[data-anchor="discard"].click'), 0, 'the pile cannot be tapped');
+  await wsSend(b, { type: 'take' });
+  await waitToast(b, /./);
+  eq((await st(b)).phase, 'draw', 'taking from an empty pile is refused');
+  // The first card lands on the empty slot: the slot stays outlined under it until it lands, never a blank card.
+  await a.page.evaluate(() => {
+    window.__frames = [];
+    const tick = () => {
+      const d = document.querySelector('[data-anchor="discard"]');
+      if (d.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running')) {
+        const u = document.querySelector('.stack.disc .card.under');
+        window.__frames.push({ slot: !!u && u.classList.contains('empty'), blank: getComputedStyle(d.parentElement, '::before').display !== 'none' });
+      }
+      if (window.__frames.length < 400) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await drawSwap(b, 0);
+  await until(a, () => S.discardTop === '6C', null, 3000, 'the first card on the pile');
+  await sleep(900);
+  const f = await a.page.evaluate(() => window.__frames);
+  assert(f.length > 5, `the first card flew onto the pile (${f.length} frames)`);
+  eq([...new Set(f.map((x) => `${x.slot}/${x.blank}`))], ['true/false'], 'during the flight the empty slot shows under the card, with no blank card');
+  eq(await pileLook(a), { face: '6C', slot: false, blankBehind: true, tappable: true, sameSize: true, label: 'Tap to take' }, 'the pile after the first swap');
+  await until(b, () => /Have a 6\?/.test(document.querySelector('.prompt').textContent), null, 2000, 'the match hint once there is a card');
+  eq(await count(a, '#matchBtn'), 1, 'the Match button appears');
+  // Taking the only card empties the pile again: straight back to the slot.
+  await tap(a, '[data-anchor="discard"].click');
+  await until(b, () => S.phase === 'decide' && S.discardTop === null, null, 3000, 'the only discard taken');
+  await sleep(500);
+  eq(await pileLook(b), { face: '', slot: true, blankBehind: false, tappable: false, sameSize: true, label: 'Discard' }, 'the pile is an empty slot again');
+  eq(await count(b, '#matchBtn'), 0, 'no Match button again');
+  await shot(b, 'discard-empty-again');
 });
 
 /* ---------- nudge: real clients, real server, real socket ---------- */

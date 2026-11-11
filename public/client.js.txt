@@ -240,7 +240,7 @@ function legal() {
       if (S.deckCount > 0) A.tap.set('deck', { msg: { type: 'draw' } });
       if (top) A.tap.set('discard', { msg: { type: 'take' } });
       A.cactusOk = S.cactusBy === null;
-      say(S.cactusBy !== null ? 'Your last turn' : 'Your turn', join('Tap the deck to draw, or the discard pile to take its top card.', A.cactusOk && 'Think your hand is lowest? Call Cactus instead.'));
+      say(S.cactusBy !== null ? 'Your last turn' : 'Your turn', join(!top ? 'Tap the deck to draw a card.' : S.deckCount > 0 ? 'Tap the deck to draw, or the discard pile to take its top card.' : 'Tap the discard pile to take its top card.', A.cactusOk && 'Think your hand is lowest? Call Cactus instead.'));
     } else if (S.phase === 'decide') {
       const any = P.hand.some(Boolean);
       P.hand.forEach((c, si) => { if (c || !any) { A.tap.set(slot(me, si), { msg: { type: 'swap', si } }); addDrag('held', slot(me, si), { type: 'swap', si }); } });
@@ -851,6 +851,7 @@ function buildTable() {
       center.hidden = ended;
       paintCard(deck, S.deckCount ? 'X' : null); markCard(deck);
       paintCard(disc, S.discardTop); markCard(disc);
+      tog(disc.parentElement, 'bare', !S.discardTop); // an empty pile is an outlined slot, not a blank card
       setText(deckLabel, L.tap.has('deck') ? 'Tap to draw' : `Deck · ${S.deckCount}`);
       tog(deckLabel, 'go', L.tap.has('deck'));
       setText(discLabel, L.tap.has('discard') ? 'Tap to take' : 'Discard');
@@ -980,10 +981,12 @@ function fly(el, src, delay = 0, dur = 420) {
   if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
   // Later flights pass over earlier ones (a swapped-out card leaves over the card arriving in its slot); all stay under overlays.
   el.style.zIndex = String(60 + (++flightZ % 20));
-  const under = el._was && el.closest('.stack') ? staticCard(el._was, 'pile under') : null;
-  if (under) el.before(under);
+  // The pile keeps showing what was there (a card, or the empty slot) until the new card lands on it.
+  const under = el._was !== undefined && el.closest('.stack') ? staticCard(el._was, 'pile under') : null;
+  const stack = under && el.parentElement;
+  if (under) { el.before(under); tog(stack, 'bare', !el._was); }
   const a = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s}) rotate(-4deg)` }, { transform: 'none' }], { duration: dur, delay, easing: SPRING, fill: 'backwards' });
-  a.onfinish = a.oncancel = () => { el.style.zIndex = ''; under?.remove(); };
+  a.onfinish = a.oncancel = () => { el.style.zIndex = ''; if (under) { under.remove(); tog(stack, 'bare', !el.dataset.face); } };
 }
 function flip(el, delay = 0) {
   if (!el || calm()) return;

@@ -243,6 +243,8 @@ details.rules b{color:var(--text);font-weight:600}
 .stack.disc::before{transform:rotate(-7deg)}
 .stack .card{z-index:1}
 .stack.disc .card{rotate:2deg}
+.stack.bare::before{display:none}
+.stack.disc .card.empty{rotate:0deg;border-width:1.5px;background:rgba(255,255,255,.55)}
 .pile-label{max-width:calc(var(--cw-pile) * 2 + 24px);overflow:hidden;text-overflow:ellipsis;font-size:11px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;transition:color .15s ease}
 .pile-label.go{color:var(--sage-deep)}
 .held .card{rotate:-3deg;translate:0 -4px}
