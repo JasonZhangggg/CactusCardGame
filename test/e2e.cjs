@@ -983,6 +983,68 @@ for (const n of [2, 4]) scenario(`phone 390x844: the play area fits without scro
   await fits(ph, 'watching');
 });
 
+/* ---------- nudge (client side; the server half lands separately, so S.waiting is injected here) ---------- */
+scenario('nudge button: names who is poked, every click sends and answers at once, quick clicks build a combo', async (t) => {
+  const ps = await setup(t, 3);
+  const [a, b, c] = ps;
+  await rig(a, { hands: { 0: H4[0], 1: H4[1], 2: H4[2] }, discard: ['KS'] });
+  await readyAll(ps);
+  // P1 is up. Hold nudges back on the wire and say the table waits on P1 (re-set before each look,
+  // since this worktree's server doesn't send S.waiting and any broadcast would clear it).
+  for (const p of [a, b, c]) await p.page.evaluate(() => { const real = ws.send.bind(ws); window.__sent = []; ws.send = (m) => { const o = JSON.parse(m); if (o.type === 'nudge') window.__sent.push(o); else real(m); }; });
+  const waitOn = (p, w) => p.page.evaluate((w) => { S.waiting = w ?? [S.turn]; render(); }, w);
+  await waitOn(b);
+  eq(await count(b, '#nudgeBtn'), 0, 'the player being waited on has no nudge button');
+  await waitOn(a);
+  eq((await a.page.textContent('#nudgeBtn')).trim(), 'Nudge P1', 'the button names who gets poked');
+  await waitOn(c, [0, 1]);
+  eq((await c.page.textContent('#nudgeBtn')).trim(), 'Nudge 2 players', 'several targets are counted');
+  const mash = await a.page.evaluate(() => {
+    const btn = () => document.querySelector('#nudgeBtn');
+    const out = [];
+    for (let i = 0; i < 5; i++) { btn().click(); out.push({ disabled: btn().disabled, moving: btn().getAnimations().filter((x) => !(x instanceof CSSAnimation)).length }); }
+    return { out, combo: btn().querySelector('.combo').textContent, shown: btn().querySelector('.combo').classList.contains('on') };
+  });
+  eq(mash.out.map((x) => x.disabled), [false, false, false, false, false], 'never disabled between clicks');
+  eq(mash.out.map((x) => x.moving), [1, 1, 1, 1, 1], 'each click restarts the one press animation instead of stacking');
+  eq([mash.combo, mash.shown], ['×5', true], 'quick clicks show a combo');
+  eq((await a.page.evaluate(() => window.__sent)).length, 5, 'every click sends a nudge');
+  await sleep(1300);
+  eq(await a.page.evaluate(() => document.querySelector('#nudgeBtn .combo').classList.contains('on')), false, 'the combo settles when the clicking stops');
+  await waitOn(a);
+  await tap(a, '#nudgeBtn');
+  eq([(await a.page.evaluate(() => window.__sent)).length, await a.page.evaluate(() => document.querySelector('#nudgeBtn .combo').classList.contains('on'))], [6, false], 'a fresh click starts a new combo');
+});
+
+scenario('incoming nudge: the target is told, everyone sees the seats move, spectators only watch', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: H4, discard: ['KS'] });
+  await readyAll([a, b]);
+  const spec = await t.player('spec');
+  await spec.page.goto(BASE + '#' + (await st(a)).code);
+  await until(spec, () => S && S.you === -1 && S.status === 'play', null, 6000, 'spectator view');
+  const msg = { type: 'nudge', from: 0, to: [1] };
+  // onMessage is the socket handler; feed it the server's broadcast directly.
+  const seen = async (p) => p.page.evaluate((m) => { onMessage(m); return { target: document.querySelector('[data-who="1"]')?.getAnimations().length > 0, sender: document.querySelector('[data-who="0"]')?.getAnimations().length > 0 }; }, msg);
+  eq(await seen(b), { target: false, sender: true }, "target: P0's seat moves (P1's own hand bounces instead)");
+  await waitToast(b, /^P0 nudged you$/);
+  eq(await b.page.evaluate(() => document.querySelector('.dock').getAnimations().length > 0), true, 'the target instruction panel shakes');
+  eq(await seen(a), { target: true, sender: false }, "sender: the poked player's seat moves");
+  eq(await seen(spec), { target: true, sender: true }, 'spectator sees who poked whom');
+  await sleep(300);
+  for (const p of [a, spec]) eq((await toasts(p)).filter((x) => /nudged/.test(x)), [], `[${p.label}] no toast for players who were not nudged`);
+  // Spam stays bearable: one toast counting up, one running shake per element.
+  const spam = await b.page.evaluate((m) => {
+    for (let i = 0; i < 12; i++) onMessage(m);
+    const own = (sel) => document.querySelector(sel).getAnimations().filter((x) => !(x instanceof CSSAnimation)).length;
+    return { dock: own('.dock'), hand: own('.mine .hand'), seat: own('[data-who="0"]') };
+  }, msg);
+  eq(spam, { dock: 1, hand: 1, seat: 1 }, 'twelve nudges keep one animation per element');
+  eq((await toasts(b)).filter((x) => /nudged/.test(x)), ['P0 nudged you ×13'], 'toasts coalesce into one that counts');
+  await spec.page.evaluate(() => { S.waiting = [S.turn]; render(); });
+  eq(await count(spec, '#nudgeBtn'), 0, 'spectators get no nudge button');
+});
+
 /* ---------- runner ---------- */
 (async () => {
   browser = await chromium.launch();
