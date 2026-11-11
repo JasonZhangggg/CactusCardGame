@@ -18,6 +18,19 @@ const fx = (s, moves = [], kind = "move", extra = {}) => { s.fx = { n: (s.fx?.n 
 const log = (s, msg) => { s.log = [...s.log, msg].slice(-50); };
 const nm = (s, i) => s.players[i]?.name || "Player";
 
+// Gives `card` to player `pi`: the lowest empty slot, else the end. Existing cards never move. Returns the slot.
+function giveCard(s, pi, card) {
+  const hand = s.players[pi].hand;
+  let at = hand.indexOf(null);
+  if (at < 0) at = hand.length;
+  hand[at] = card;
+  return at;
+}
+// Only empty slots after the last card go, and never below the 4 dealt slots, so no card changes index.
+function trimHand(hand) {
+  while (hand.length > 4 && hand[hand.length - 1] === null) hand.pop();
+}
+
 function ensureDeck(s) {
   if (s.deck.length) return true;
   if (s.discard.length > 1) { const top = s.discard.pop(); s.deck = shuffle(s.discard); s.discard = [top]; log(s, "Deck ran out: the discard pile was shuffled in."); return true; }
@@ -39,10 +52,9 @@ function endRound(s) {
     const callerScore = handScore(s.players[c].hand);
     const beaten = s.players.some((p, i) => i !== c && handScore(p.hand) < callerScore);
     if (beaten && ensureDeck(s)) {
-      const hand = s.players[c].hand;
       penalty = s.deck.pop();
-      hand.push(penalty);
-      fx(s, [{ from: "deck", to: `p:${c}:${hand.length - 1}` }], "cactusPenalty", { who: c, card: penalty });
+      const at = giveCard(s, c, penalty);
+      fx(s, [{ from: "deck", to: `p:${c}:${at}` }], "cactusPenalty", { who: c, card: penalty });
       log(s, `${nm(s, c)} called Cactus but didn't have the lowest total, so they draw a ${pretty(penalty)}.`);
     }
   }
@@ -215,8 +227,8 @@ function act(s, pid, m, online = new Set()) {
       if (pi === i) return "Pick another player.";
       if (pi === s.cactusBy) return "The Cactus caller's hand is locked.";
       if (!ensureDeck(s)) { log(s, "No cards left to give."); finishPower(s); return; }
-      t.hand.push(s.deck.pop());
-      fx(s, [{ from: "deck", to: `p:${pi}:${t.hand.length - 1}` }], "ace", { who: pi, by: i });
+      const at = giveCard(s, pi, s.deck.pop());
+      fx(s, [{ from: "deck", to: `p:${pi}:${at}` }], "ace", { who: pi, by: i });
       log(s, `${p.name} played an Ace: ${t.name} draws a card.`);
       finishPower(s); return;
     }
@@ -233,14 +245,14 @@ function act(s, pid, m, online = new Set()) {
       if (s.status !== "play" || !s.discard.length || !hand[si]) return "Nothing to match right now.";
       if (myTurn && s.phase === "decide") return "Swap the card you are holding first.";
       const c = hand[si], top = s.discard[s.discard.length - 1];
-      if (rank(c) === rank(top)) { hand[si] = null; s.discard.push(c); fx(s, [], "match", { who: i, ok: true, si, card: c }); log(s, `${p.name} matched a ${pretty(c)} onto the pile!`);
+      if (rank(c) === rank(top)) { hand[si] = null; trimHand(hand); s.discard.push(c); fx(s, [], "match", { who: i, ok: true, si, card: c }); log(s, `${p.name} matched a ${pretty(c)} onto the pile!`);
         if (POWERS.has(rank(c))) {
           const ahead = powerLine(s).length;
           s.queue.push({ who: i, power: rank(c) });
           log(s, ahead ? `${p.name} will use the ${pretty(c)} after the ${ahead === 1 ? "current power" : ahead + " powers ahead"}.` : `${p.name} gets to use the ${pretty(c)}.`);
         } }
       else if (!ensureDeck(s)) log(s, `${p.name} missed a match with a ${pretty(c)}.`);
-      else { hand.push(s.deck.pop()); fx(s, [{ from: "deck", to: `p:${i}:${hand.length - 1}` }], "match", { who: i, ok: false, si, card: c }); log(s, `${p.name} tried a ${pretty(c)} on a ${pretty(top)}: wrong, so they take a penalty card.`); }
+      else { const at = giveCard(s, i, s.deck.pop()); fx(s, [{ from: "deck", to: `p:${i}:${at}` }], "match", { who: i, ok: false, si, card: c }); log(s, `${p.name} tried a ${pretty(c)} on a ${pretty(top)}: wrong, so they take a penalty card.`); }
       return;
     }
     case "skipTurn":

@@ -385,6 +385,76 @@ test("view().waiting matches waitingOn", () => {
   assert.deepEqual(view(l, "p1", allOnline(l)).waiting, [0]);
 });
 
+/* ---------------- received cards fill the lowest hole ---------------- */
+
+const HOLE = ["2S", null, "4S", "5S"];
+const wrong = (hands, deck) => table(2, { hands, deck, discard: ["9S"] });
+const anchors = (s) => s.fx.moves.map((m) => m.to);
+
+test("wrong match with a hole: the penalty lands in the hole, nothing else moves, fx names the hole", () => {
+  const s = wrong([HOLE, ["3S", "3H", "3D", "3C"]], ["JS", "6D"]);
+  ok(s, "p0", { type: "match", si: 2 }); // 4S on a 9S
+  assert.deepEqual(s.players[0].hand, ["2S", "6D", "4S", "5S"]);
+  assert.deepEqual(anchors(s), ["p:0:1"]);
+});
+
+test("wrong match with two holes: lowest first, then the next; with none, appended", () => {
+  const s = wrong([[null, "3S", null, "5S"], ["3S", "3H", "3D", "3C"]], ["JS", "7D", "6D"]);
+  ok(s, "p0", { type: "match", si: 1 });
+  assert.deepEqual(s.players[0].hand, ["6D", "3S", null, "5S"]);
+  assert.deepEqual(anchors(s), ["p:0:0"]);
+  ok(s, "p0", { type: "match", si: 3 });
+  assert.deepEqual(s.players[0].hand, ["6D", "3S", "7D", "5S"]);
+  assert.deepEqual(anchors(s), ["p:0:2"]);
+  const t = wrong([["2S", "3S", "4S", "5S"], ["3S", "3H", "3D", "3C"]], ["JS", "6D"]);
+  ok(t, "p0", { type: "match", si: 0 });
+  assert.deepEqual(t.players[0].hand, ["2S", "3S", "4S", "5S", "6D"]);
+  assert.deepEqual(anchors(t), ["p:0:4"]);
+});
+
+test("Ace target with a hole gets the card in the hole; without one it is appended", () => {
+  let s = table(2, { hands: [["2S", "3S", "4S", "5S"], HOLE], deck: ["JS", "6D"], turn: 1, queue: [{ who: 0, power: "A" }] });
+  ok(s, "p0", { type: "ace", pi: 1 });
+  assert.deepEqual(s.players[1].hand, ["2S", "6D", "4S", "5S"]);
+  assert.deepEqual(anchors(s), ["p:1:1"]);
+  s = table(2, { hands: [["2S", "3S", "4S", "5S"], ["2S", "3S", "4S", "5S"]], deck: ["JS", "6D"], turn: 1, queue: [{ who: 0, power: "A" }] });
+  ok(s, "p0", { type: "ace", pi: 1 });
+  assert.equal(s.players[1].hand[4], "6D");
+  assert.deepEqual(anchors(s), ["p:1:4"]);
+});
+
+test("Cactus penalty with a hole lands in the hole and counts", () => {
+  const s = table(2, { hands: [["5S", null, "5D", "5C"], ["2S", "2H", "2D", "2C"]], deck: ["JS", "4D", "3D"] });
+  ok(s, "p0", { type: "cactus" });
+  ok(s, "p1", { type: "draw" });
+  ok(s, "p1", { type: "swap", si: 0 });
+  assert.equal(s.status, "roundEnd");
+  assert.deepEqual(s.players[0].hand, ["5S", "4D", "5D", "5C"]);
+  assert.deepEqual(anchors(s), ["p:0:1"]);
+  assert.equal(s.last.scores[0], 19);
+});
+
+test("matching away a 5th or 6th card trims trailing holes, never below 4 and never past a card", () => {
+  const six = ["2S", "3S", "4S", "5S", "9H", "9C"];
+  let s = table(2, { hands: [six, ["3S", "3H", "3D", "3C"]], discard: ["9S"] });
+  ok(s, "p0", { type: "match", si: 5 });
+  assert.equal(s.players[0].hand.length, 5);
+  ok(s, "p0", { type: "match", si: 4 });
+  assert.deepEqual(s.players[0].hand, ["2S", "3S", "4S", "5S"]);
+  // the 5th goes first while the 6th stays: the hole is not trailing
+  s = table(2, { hands: [six, ["3S", "3H", "3D", "3C"]], discard: ["9S"] });
+  ok(s, "p0", { type: "match", si: 4 });
+  assert.deepEqual(s.players[0].hand, ["2S", "3S", "4S", "5S", null, "9C"]);
+  ok(s, "p0", { type: "match", si: 5 });
+  assert.equal(s.players[0].hand.length, 4);
+  // holes inside the first 4 slots stay, and 4 slots stay even when all are empty
+  s = table(2, { hands: [["9H", null, null, "9C", "9D"], ["3S", "3H", "3D", "3C"]], discard: ["9S"] });
+  ok(s, "p0", { type: "match", si: 4 });
+  ok(s, "p0", { type: "match", si: 3 });
+  ok(s, "p0", { type: "match", si: 0 });
+  assert.deepEqual(s.players[0].hand, [null, null, null, null]);
+});
+
 /* ---------------- fuzz ---------------- */
 
 const JUNK = [-1, 0, 1, 2, 3, 4, 5, 1.5, "1", "0", null, undefined, NaN, 99, true, false, {}, [], "length", Infinity, -0];
@@ -474,6 +544,7 @@ function structural(g) {
   if (s.status === "play") assert.ok(s.cactusBy === null || (s.cactusBy >= 0 && s.cactusBy < n));
   if (n) { assert.ok(s.players.some((p) => p.id === s.hostId), "host seated"); assert.ok(s.players.some((p) => p.id === s.chooserId), "chooser seated"); }
   s.players.forEach((p) => { if (s.status === "peek") assert.ok(p.peeked.length <= s.peekCount); p.hand.forEach((c) => assert.ok(c === null || typeof c === "string")); });
+  s.players.forEach((p) => assert.ok(p.hand.length <= 4 || p.hand.at(-1) !== null, `trailing empty slot in a ${p.hand.length}-slot hand`));
   assert.equal(new Set(s.players.map((p) => p.id)).size, n, "unique ids");
   const w = waitingOn(s, g.online);
   w.forEach((i) => assert.ok(Number.isInteger(i) && i >= 0 && i < n, `waiting index ${i}`));
@@ -536,12 +607,24 @@ function applyMove(g, pid, m) {
   if (m.type === "leave" && g.base && leaverHand) leaverHand.forEach((c) => c && g.base.set(c, g.base.get(c) - 1));
   if (g.base) assert.ok(sameMultiset(multisetOf(s), g.base), `cards not conserved after ${JSON.stringify(m)}: ${diffMultiset(multisetOf(s), g.base)}`);
   structural(g);
+  if (m.type !== "leave" && m.type !== "join" && s.players.length === beforeS.players.length && !(status0 !== "peek" && s.status === "peek")) {
+    const ai = s.players.findIndex((p) => p.id === pid);
+    // Cells the move itself rewrites: a swap or match by the actor, or the two cells of a Jack.
+    const own = new Set(m.type === "swap" || m.type === "match" ? [`${ai}:${m.si}`] : m.type === "jack" ? [`${m.a?.[0]}:${m.a?.[1]}`, `${m.b?.[0]}:${m.b?.[1]}`] : []);
+    s.players.forEach((p, i) => {
+      const B = beforeS.players[i].hand;
+      B.forEach((c, k) => { if (c !== null && !own.has(`${i}:${k}`)) assert.equal(p.hand[k], c, `card at p${i}[${k}] moved by ${JSON.stringify(m)}`); });
+      const first = B.includes(null) ? B.indexOf(null) : B.length;
+      p.hand.forEach((c, k) => { if (c !== null && (k >= B.length || B[k] === null) && !own.has(`${i}:${k}`)) assert.equal(k, first, `card added at p${i}[${k}], lowest empty slot was ${first}`); });
+    });
+  }
   if (callerSnap !== null && s.cactusBy === beforeS.cactusBy && s.players.length === beforeS.players.length) {
     const c = s.cactusBy, now = JSON.stringify(s.players[c].hand), ownMatch = m.type === "match" && s.players[c].id === pid;
     if (s.status === "play") assert.ok(ownMatch || now === callerSnap, `caller's hand changed by ${JSON.stringify(m)} from ${pid}`);
     else {
-      const hand = s.players[c].hand, pen = s.last.penalty;
-      assert.ok(ownMatch || JSON.stringify(pen ? hand.slice(0, -1) : hand) === callerSnap, "caller's hand changed before round end");
+      const hand = s.players[c].hand, pen = s.last.penalty, snap = JSON.parse(callerSnap);
+      const diff = hand.map((x, k) => k).filter((k) => hand[k] !== (snap[k] ?? null));
+      assert.ok(ownMatch || (pen ? diff.length === 1 && hand[diff[0]] === pen : diff.length === 0), "caller's hand changed before round end");
     }
   }
   if (status0 === "play" && s.status === "roundEnd") roundEndChecks(g, beforeS);
@@ -558,7 +641,7 @@ function roundEndChecks(g, before) {
   assert.deepEqual(s.players.map((p) => p.total), before.players.map((p, i) => p.total + scores[i]));
   assert.equal(s.chooserId, s.players[L.winners[0]].id);
   if (c !== null) {
-    const pre = L.penalty ? s.players[c].hand.slice(0, -1) : s.players[c].hand;
+    const pre = before.players[c].hand;
     const preScore = pre.reduce((t, x) => t + (x ? valueOf(x) : 0), 0);
     const beaten = s.players.some((p, i) => i !== c && scores[i] < preScore);
     if (beaten) assert.ok(L.penalty || (s.deck.length === 0 && s.discard.length <= 1), "beaten caller gets a penalty card");
