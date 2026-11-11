@@ -405,6 +405,16 @@ body.offline .play .card{filter:grayscale(.5)}
   .banner div{animation-name:bannerFade!important;animation-duration:1.8s!important}
 }
 @keyframes bannerFade{0%{opacity:0}12%,82%{opacity:1}100%{opacity:0}}
+/* sound toggle */
+.top>.hdr{margin-left:auto}
+.btn.sound{flex:none;width:44px;min-height:44px;padding:0;margin-left:-4px;color:var(--sage-deep);border-color:transparent}
+.btn.sound svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.btn.sound .x,.btn.sound.off .w{display:none}
+.btn.sound.off{color:var(--faint)}
+.btn.sound.off .x{display:inline}
+@media (hover:hover) and (pointer:fine){.btn.sound:hover:not(:disabled){border-color:var(--line);background:var(--bg)}}
+.sndlink{margin:12px 20px 0 40px;font-size:13px;color:var(--dim)}
+.sndlink a{color:var(--sage-deep)}
 </style>
 </head>
 <body>
@@ -414,10 +424,12 @@ body.offline .play .card{filter:grayscale(.5)}
     <span>Cactus</span>
   </a>
   <div class="hdr" id="hdr"></div>
+  <button class="btn sound" id="soundBtn" type="button" aria-label="Mute sounds" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="w" d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.6 7.6 0 0 1 0 11"/><path class="x" d="M16 9.5l5 5M21 9.5l-5 5"/></svg></button>
 </header>
 <main id="app"></main>
 <div id="layer" aria-hidden="true"></div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="/sound.js"></script>
 <script src="/client.js"></script>
 </body>
 </html>

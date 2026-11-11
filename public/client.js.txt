@@ -381,6 +381,7 @@ document.addEventListener('click', (e) => {
   if (suppressClick) { suppressClick = false; return; }
   const t = e.target;
   if (!(t instanceof Element)) return;
+  sound('click', { target: t });
   const card = t.closest('.card[data-anchor]');
   if (card) return onTapCard(card);
   const seat = t.closest('[data-seat]');
@@ -442,6 +443,7 @@ function startDrag() {
   g.style.cssText = `left:${r.left}px;top:${r.top}px;--w:${r.width}px`;
   $('#layer').append(g);
   Object.assign(drag, { on: true, ghost: g, r0: r });
+  sound('pickup');
   ui.sel = [];
   if (ui.mode === 'match') ui.mode = null;
   document.body.classList.add('dragging');
@@ -464,6 +466,7 @@ function drop() {
   if (!d.on) return paintDrag(); // a plain tap: the click handler takes it
   suppressClick = true; setTimeout(() => (suppressClick = false), 0);
   const t = d.over && d.targets.get(d.over), target = d.over && q(d.over);
+  sound('drop', { ok: !!(t && target && !pending && online) });
   if (t && target && !pending && online) {
     const tr = target.getBoundingClientRect(), r0 = d.r0;
     const dx = tr.left + tr.width / 2 - (r0.left + r0.width / 2), dy = tr.top + tr.height / 2 - (r0.top + r0.height / 2);
@@ -517,6 +520,7 @@ function paintDrag() {
 // A toast with a key updates in place (and stays a little longer) instead of stacking up.
 const keyedToasts = new Map();
 function toast(text, kind = '', key = null) {
+  sound('toast', { kind });
   const live = key && keyedToasts.get(key);
   if (live && live.el.isConnected) {
     live.el.textContent = text;
@@ -658,6 +662,7 @@ function rulesEl() {
       <li>The card you swap out is played. A <b>Jack</b> blind-swaps any two cards, a <b>Queen</b> lets you peek at any card, an <b>Ace</b> makes another player draw a card.</li>
       <li><b>Match</b> any time: drag one of your cards onto a discard of the same rank. Guess wrong and you take a penalty card. A matched Jack, Queen or Ace gets used too, in line behind any power already being used.</li>
       <li>Think you're lowest? Call <b>Cactus</b> at the start of your turn instead of drawing. Your cards are locked, everyone else gets one last turn, then hands are scored. If someone beats your total, you draw one extra card and it counts.</li>` }),
+    h('p', { class: 'sndlink', html: 'Hear every sound in the game on the <a href="/sounds" target="_blank" rel="noopener">soundboard</a>.' }),
     h('div', { class: 'values' }, ['*R', 'KH', 'AS', '7D', '10C', 'JH', 'QS', 'KS'].map((c) => staticCard(c, '', true))));
 }
 
@@ -889,6 +894,7 @@ function render() {
   if (!view || view.kind !== kind) { view = kind === 'lobby' ? buildLobby() : buildTable(); showScreen(view.root); fresh = true; }
   const before = fresh ? {} : capture();
   view.update();
+  sound('state');
   const myTurn = S.status === 'play' && S.turn === S.you;
   if (!ui.titleFlash) document.title = myTurn ? 'Your turn · Cactus' : S.status === 'peek' && S.you >= 0 && !S.players[S.you].ready ? 'Peek · Cactus' : 'Cactus';
   if (kind === 'table') animate(before, fresh);
@@ -1015,6 +1021,7 @@ function nudge(el) {
   const now = Date.now();
   ui.combo = now - ui.comboAt < 1000 ? ui.combo + 1 : 1;
   ui.comboAt = now;
+  sound('nudgeSend', { combo: ui.combo });
   const k = Math.min(ui.combo, 10) / 10; // 0.1 .. 1
   buzz(8);
   el = el && el.isConnected ? el : $('#nudgeBtn');
@@ -1061,6 +1068,7 @@ function onNudge(m) {
     const now = Date.now(), c = ui.nudged[m.from];
     const n = c && now - c.at < 3200 ? c.n + 1 : 1;
     ui.nudged[m.from] = { n, at: now };
+    sound('nudged');
     toast(n > 1 ? `${name} nudged you ×${n}` : `${name} nudged you`, 'sage', 'nudge:' + m.from);
     buzz([30, 50, 30]);
     if (document.hidden && !ui.titleFlash) flashTitle(`${name} nudged you`);
@@ -1123,3 +1131,132 @@ function closeReveal(quiet) {
 motionPref.addEventListener?.('change', () => S && render());
 window.addEventListener('hashchange', route);
 route();
+
+/* ---------- sound ---------- */
+// Every sound decision lives here; the rest of the client only reports moments with sound(event, detail).
+// Gestures sound at once. Table events come from state changes and are timed to land with their animation.
+const SND_LAND = 0.45;  // a spring flight first reaches its target at ~43% of its duration (then overshoots 5%)
+const SND_OTHER = 0.5;  // other players' ordinary moves, so a table of six stays calm
+const SND_DEALS = 16;   // most landings a deal sounds; a 10-player deal becomes a ripple, not a wall
+const SND_LEN = { cactus: 0.62, match: 0.4, miss: 0.28, swap: 0.22, ace: 0.2, peek: 0.26, win: 0.72, lose: 0.68, deal: 0.06 };
+// When a flight of `dur` ms that starts after `delay` ms lands, in seconds. Reduced motion has no flight.
+const sndLand = (delay, dur, calmAt = 0) => (calm() ? calmAt : (delay + SND_LAND * dur) / 1000);
+const sndGain = (own) => (own ? {} : { gain: SND_OTHER });
+
+// moment -> the Sfx.play calls it makes: [name, delay in s, options].
+const SOUND = {
+  tap: () => [['tap']],
+  select: () => [['tap', 0, { gain: 0.6 }]],
+  pickup: () => [['pickup']],
+  drop: (d) => [['drop', 0, d.ok ? {} : { gain: 0.5 }]],
+  nudgeSend: (d) => [['nudgeSend', 0, { step: Math.min(Math.max(d.combo - 1, 0), 8) }]],
+  nudged: () => [['nudged']],
+  error: () => [['error']],
+  // fly(el, deck, n * 45, 480) per card, in slot order
+  deal: (d) => d.cards.map(([n, own]) => ['deal', calm() ? n * 0.03 : (n * 45 + SND_LAND * 480) / 1000, own ? {} : { gain: 0.6 }]),
+  // the card leaves the deck at once; turnOver(el, 420) is edge-on at ~550 ms, when the face appears
+  draw: (d) => [['draw', 0, sndGain(d.own)], ...(d.flip ? [['flip', calm() ? 0.12 : 0.5]] : [])],
+  // a swap lands the drawn card first, and the replaced card 120 ms later on the pile
+  place: (d) => d.moves.map((n) => ['place', sndLand(n * 120, 420, n * 0.12), sndGain(d.own)]),
+  // both cards cross at once; the sound's own settle (0.15 s in) meets the landing
+  jack: (d) => [['swap', Math.max(0, sndLand(0, 420) - 0.15), d.own ? {} : { gain: 0.8 }]],
+  ace: (d) => [['ace', Math.max(0, sndLand(0, 420) - 0.11), d.own ? {} : { gain: 0.8 }]],
+  peek: () => [['peek']],
+  // the pile pops at 320 ms (slap); a wrong card hits the pile ~0.38 s into slapBack and its penalty flies at 1.5 s
+  match: () => [['match', calm() ? 0 : 0.3]],
+  miss: (d) => [['miss', calm() ? 0 : 0.38], ['place', sndLand(1500, 420, 0.35), sndGain(d.own)]],
+  cactus: () => [['cactus']],
+  turn: () => [['turn']],
+  win: () => [['win']],
+  lose: () => [['lose']],
+  join: () => [['join', 0, { gain: 0.7 }]],
+};
+
+let sndPrev = null, sndQuiet = false, sndNudgedAt = 0;
+function sound(event, d = {}) {
+  try {
+    if (!window.Sfx) return;
+    if (event === 'state') return sndState();
+    if (event === 'click') {
+      const b = d.target.closest('button');
+      if (b) return b.id === 'nudgeBtn' || b.disabled ? undefined : sndPlay('tap');
+      const card = d.target.closest('.card[data-anchor]');
+      if (card && L?.tap.get(card.dataset.anchor)?.jack) sndPlay('select');
+      return;
+    }
+    // A toast that comes with a table event is announced by that event's own sound.
+    if (event === 'toast') return d.kind === 'warn' && !sndQuiet ? sndPlay('error') : undefined;
+    if (event === 'nudged') { const now = Date.now(); if (now - sndNudgedAt < 400) return; sndNudgedAt = now; }
+    sndPlay(event, d);
+  } catch (e) {}
+}
+// Returns when the moment's sounds are over, in seconds from now.
+function sndPlay(moment, d = {}, after = 0) {
+  const calls = SOUND[moment](d);
+  if (!Sfx.muted) for (const [name, delay = 0, o] of calls) Sfx.play(name, { ...o, delay: after + delay });
+  return Math.max(0, ...calls.map(([name, delay = 0]) => after + delay + (SND_LEN[name] || 0.12)));
+}
+const sndMyTurn = (s) => s.status === 'play' && s.you >= 0 && s.turn === s.you;
+const sndMyPower = (s) => s.status === 'play' && s.you >= 0 && !!s.powers?.[0] && s.powers[0].who === s.you && !s.powers[0].own;
+const sndSeen = (s) => (s.players[s.you]?.hand || []).filter((c) => c && c !== 'X').length;
+
+// Compares each new state with the last one this page saw. The first state of a page or table only sets the baseline,
+// so a load, a reload or a late join is silent, and a re-sent state changes nothing.
+function sndState() {
+  const prev = sndPrev;
+  if (prev === S) return;
+  sndPrev = S;
+  if (!prev || prev.code !== S.code) return;
+  const me = S.you, fx = S.fx, m = [];
+  if (fx && fx.n !== prev.fx?.n) {
+    sndQuiet = true; queueMicrotask(() => (sndQuiet = false));
+    const moves = fx.moves || [];
+    const actorOf = (a) => (/^p:/.test(a || '') ? +a.split(':')[1] : prev.powers?.[0]?.who ?? prev.turn);
+    if (fx.kind === 'deal') {
+      const cards = [...document.querySelectorAll('.card[data-anchor^="p:"]')].sort((a, b) => +a.dataset.anchor.split(':')[2] - +b.dataset.anchor.split(':')[2]);
+      const pick = cards.length <= SND_DEALS ? cards.map((_, n) => n) : Array.from({ length: SND_DEALS }, (_, i) => Math.round((i * (cards.length - 1)) / (SND_DEALS - 1)));
+      m.push(['deal', { cards: pick.map((n) => [n, +cards[n].dataset.anchor.split(':')[1] === me]) }]);
+    } else if (fx.kind === 'move' && moves.length === 1 && moves[0].to === 'held') {
+      const own = S.turn === me;
+      if (moves[0].from === 'deck') m.push(['draw', { own, flip: own && !!S.drawn && S.drawn !== 'X' }]);
+      else m.push(['place', { own, moves: [0] }]);
+    } else if (fx.kind === 'move' && isExchange(moves)) {
+      m.push(['jack', { own: actorOf() === me || moves.some((mv) => actorOf(mv.to) === me) }]);
+    } else if (fx.kind === 'move') {
+      // A dragged card already landed under the finger, and its drop said so.
+      const n = moves.map((mv, i) => (landing && landing.anchor === mv.from ? -1 : i)).filter((i) => i >= 0);
+      if (n.length) m.push(['place', { own: actorOf(moves[0].to) === me, moves: n }]);
+    } else if (fx.kind === 'ace') m.push(['ace', { own: fx.by === me || fx.who === me }]);
+    else if (fx.kind === 'peek') { if (fx.by === me) m.push(['peek']); }
+    else if (fx.kind === 'match') m.push(fx.ok ? ['match'] : ['miss', { own: fx.who === me }]);
+    else if (fx.kind === 'cactus') m.push(['cactus']);
+    else if (fx.kind === 'cactusPenalty') m.push(['place', { own: fx.who === me, moves: [0] }]);
+  }
+  if (S.status === 'peek' && prev.status === 'peek' && sndSeen(S) > sndSeen(prev)) m.push(['peek']);
+  if ((S.status === 'lobby' || S.status === 'roundEnd') && S.players.length > prev.players.length) m.push(['join']);
+  // A moment that follows a move waits until the move's sounds are done, so it is heard on its own.
+  let late = null;
+  if (S.status === 'roundEnd' && prev.status !== 'roundEnd') { if (me >= 0 && S.last) late = S.last.winners.includes(me) ? 'win' : 'lose'; }
+  else if ((sndMyTurn(S) && !sndMyTurn(prev)) || (sndMyPower(S) && !sndMyPower(prev))) late = 'turn';
+  let end = 0;
+  for (const [k, d] of m) end = Math.max(end, sndPlay(k, d));
+  if (late) sndPlay(late, {}, end && end + 0.12);
+}
+
+// The speaker toggle in the header. The engine persists the setting and announces changes with sfx:mute.
+(() => {
+  const btn = $('#soundBtn');
+  if (!btn) return;
+  if (!window.Sfx || Sfx.state === 'unsupported') { btn.hidden = true; return; }
+  const show = () => {
+    btn.setAttribute('aria-pressed', String(Sfx.muted));
+    btn.title = Sfx.muted ? 'Sound is off' : 'Sound is on';
+    tog(btn, 'off', Sfx.muted);
+  };
+  btn.addEventListener('click', () => { Sfx.toggle(); show(); });
+  window.addEventListener('sfx:mute', show);
+  // The soundboard, open in another tab, changed the setting.
+  window.addEventListener('storage', (e) => { if (e.key === 'cactus.sound.muted' && (e.newValue === '1') !== Sfx.muted) Sfx.setMuted(e.newValue === '1'); });
+  window.addEventListener('hashchange', () => (sndPrev = null));
+  show();
+})();
