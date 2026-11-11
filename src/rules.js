@@ -84,6 +84,35 @@ function endTurn(s) {
   s.turn = (s.turn + 1) % s.players.length;
 }
 
+// Message fields are untrusted: turn them into indexes that are integers in range for this state,
+// or reject. Cases below read only the parsed values, never m.si / m.pi / m.a / m.b / m.n.
+const idx = (x, len) => (Number.isInteger(x) && x >= 0 && x < len ? x + 0 : null);
+function parse(s, i, m) {
+  const slot = (pi, x) => (pi === null ? null : idx(x, s.players[pi].hand.length));
+  switch (m.type) {
+    case "peek": case "swap": case "match": {
+      const si = slot(i, m.si);
+      return si === null ? { bad: { peek: "You can't peek at that card.", swap: "You can't swap that.", match: "Nothing to match right now." }[m.type] } : { si };
+    }
+    case "queen": {
+      const pi = idx(m.pi, s.players.length), si = slot(pi, m.si);
+      return si === null ? { bad: "No Queen to use." } : { pi, si };
+    }
+    case "ace": {
+      const pi = idx(m.pi, s.players.length);
+      return pi === null ? { bad: "Pick another player." } : { pi };
+    }
+    case "jack": {
+      const cell = (c) => { const pi = Array.isArray(c) ? idx(c[0], s.players.length) : null, si = slot(pi, c?.[1]); return si === null ? null : { pi, si }; };
+      const a = cell(m.a), b = cell(m.b);
+      return a && b ? { a, b } : { bad: "You can't swap those cards." };
+    }
+    case "setPeek":
+      return typeof m.n === "number" && Number.isFinite(m.n) ? { n: Math.max(0, Math.min(4, Math.trunc(m.n))) } : { bad: "Choose 0 to 4 cards." };
+  }
+  return {};
+}
+
 // Applies one move. Returns an error string, or {reveal} for a private peek, or nothing.
 function act(s, pid, m, online = new Set()) {
   const i = s.players.findIndex((p) => p.id === pid);
@@ -95,10 +124,12 @@ function act(s, pid, m, online = new Set()) {
   const myTurn = s.status === "play" && s.turn === i;
   const ap = activePower(s), myPower = ap && ap.who === i ? ap.power : null;
   s.queue = s.queue || [];
+  const q = parse(s, i, m);
+  if (q.bad) return q.bad;
   const TURN_MOVES = ["draw", "take", "cactus", "swap"];
   if (s.queue.length && TURN_MOVES.includes(m.type)) return `Wait for ${nm(s, s.queue[0].who)} to use their ${POWER_NAME[s.queue[0].power]}.`;
   const hand = p.hand;
-  const si = Number.isInteger(m.si) ? m.si : -1;
+  const { si } = q;
 
   switch (m.type) {
     case "leave":
@@ -110,7 +141,7 @@ function act(s, pid, m, online = new Set()) {
       return;
     case "setPeek":
       if (!canDeal || !(s.status === "lobby" || s.status === "roundEnd")) return "Only the round's winner can choose that.";
-      s.peekCount = Math.max(0, Math.min(4, m.n | 0)); return;
+      s.peekCount = q.n; return;
     case "start":
       if (!(s.status === "lobby" || s.status === "roundEnd")) return "A round is already running.";
       if (!canDeal) return "The last round's winner deals.";
@@ -137,7 +168,7 @@ function act(s, pid, m, online = new Set()) {
       s.cactusBy = i; s.turnsLeft = s.players.length; fx(s, [], "cactus", { who: i }); log(s, `${p.name} called Cactus! Everyone else gets one last turn.`);
       endTurn(s); return;
     case "swap": {
-      if (!myTurn || s.phase !== "decide" || si < 0 || si >= hand.length) return "You can't swap that.";
+      if (!myTurn || s.phase !== "decide") return "You can't swap that.";
       if (!hand[si]) {
         // Only a player who matched away every card may place a card in an empty slot; otherwise they'd be stuck.
         if (hand.some(Boolean)) return "Swap with one of your cards.";
@@ -162,33 +193,33 @@ function act(s, pid, m, online = new Set()) {
       log(s, `${p.name} skipped the power.`); finishPower(s); return;
     case "jack": {
       if (myPower !== "J") return "No Jack to use.";
-      const [a, b] = [m.a, m.b];
-      const A = s.players[a?.[0]]?.hand, B = s.players[b?.[0]]?.hand;
-      if (!A || !B || !A[a[1]] || !B[b[1]] || a[0] === s.cactusBy || b[0] === s.cactusBy || (a[0] === b[0] && a[1] === b[1])) return "You can't swap those cards.";
-      [A[a[1]], B[b[1]]] = [B[b[1]], A[a[1]]];
-      fx(s, [{ from: `p:${a[0]}:${a[1]}`, to: `p:${b[0]}:${b[1]}` }, { from: `p:${b[0]}:${b[1]}`, to: `p:${a[0]}:${a[1]}` }]);
-      log(s, `${p.name} swapped ${nm(s, a[0])}'s card ${a[1] + 1} with ${nm(s, b[0])}'s card ${b[1] + 1}.`);
+      const { a, b } = q;
+      const A = s.players[a.pi].hand, B = s.players[b.pi].hand;
+      if (!A[a.si] || !B[b.si] || a.pi === s.cactusBy || b.pi === s.cactusBy || (a.pi === b.pi && a.si === b.si)) return "You can't swap those cards.";
+      [A[a.si], B[b.si]] = [B[b.si], A[a.si]];
+      fx(s, [{ from: `p:${a.pi}:${a.si}`, to: `p:${b.pi}:${b.si}` }, { from: `p:${b.pi}:${b.si}`, to: `p:${a.pi}:${a.si}` }]);
+      log(s, `${p.name} swapped ${nm(s, a.pi)}'s card ${a.si + 1} with ${nm(s, b.pi)}'s card ${b.si + 1}.`);
       finishPower(s); return;
     }
     case "ace": {
-      const t = s.players[m.pi];
+      const { pi } = q, t = s.players[pi];
       if (myPower !== "A") return "No Ace to use.";
-      if (!t || m.pi === i) return "Pick another player.";
-      if (m.pi === s.cactusBy) return "The Cactus caller's hand is locked.";
+      if (pi === i) return "Pick another player.";
+      if (pi === s.cactusBy) return "The Cactus caller's hand is locked.";
       if (!ensureDeck(s)) { log(s, "No cards left to give."); finishPower(s); return; }
       t.hand.push(s.deck.pop());
-      fx(s, [{ from: "deck", to: `p:${m.pi}:${t.hand.length - 1}` }], "ace", { who: m.pi, by: i });
+      fx(s, [{ from: "deck", to: `p:${pi}:${t.hand.length - 1}` }], "ace", { who: pi, by: i });
       log(s, `${p.name} played an Ace: ${t.name} draws a card.`);
       finishPower(s); return;
     }
     case "queen": {
-      const t = s.players[m.pi];
-      if (myPower !== "Q" || !t || !t.hand[si]) return "No Queen to use.";
+      const { pi } = q, t = s.players[pi];
+      if (myPower !== "Q" || !t.hand[si]) return "No Queen to use.";
       const card = t.hand[si];
-      log(s, `${p.name} peeked at ${m.pi === i ? "their own" : t.name + "'s"} card ${si + 1}.`);
-      fx(s, [], "peek", { pi: m.pi, si, by: i });
+      log(s, `${p.name} peeked at ${pi === i ? "their own" : t.name + "'s"} card ${si + 1}.`);
+      fx(s, [], "peek", { pi, si, by: i });
       finishPower(s);
-      return { reveal: { pi: m.pi, si, card } };
+      return { reveal: { pi, si, card } };
     }
     case "match": {
       if (s.status !== "play" || !s.discard.length || !hand[si]) return "Nothing to match right now.";
@@ -242,6 +273,20 @@ export function newGame({ code, hostId, name }) {
   return { code, hostId, chooserId: hostId, status: "lobby", round: 0, peekCount: 2,
     players: [{ id: hostId, name, hand: [], ready: false, peeked: [], total: 0 }], deck: [], discard: [], turn: 0, phase: "draw",
     drawn: null, drawnFrom: null, power: null, cactusBy: null, turnsLeft: null, last: null, log: [`${name} opened the table.`] };
+}
+
+// Seats a player (or renames one already seated). Returns an error string, or nothing.
+// Keeps the invariant that, while anyone is seated, hostId and chooserId name a seated player.
+export function join(s, pid, rawName) {
+  const name = cleanName(rawName);
+  if (!name) return "Enter a name first.";
+  const p = s.players.find((x) => x.id === pid);
+  if (p) p.name = name;
+  else if (!(s.status === "lobby" || s.status === "roundEnd")) return "A round is under way. You can join when it ends.";
+  else { s.players.push({ id: pid, name, hand: [], ready: false, peeked: [], total: 0 }); log(s, `${name} sat down.`); }
+  const seated = (id) => s.players.some((x) => x.id === id);
+  if (!seated(s.hostId)) s.hostId = s.players[0].id;
+  if (!seated(s.chooserId)) s.chooserId = s.hostId;
 }
 
 export { SUITS, RANKS, rank, suit, val, pretty, fullDeck, handScore, cleanName, log, ensureDeck, deal, endRound, endTurn, powerLine, act, view };

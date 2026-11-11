@@ -1,13 +1,11 @@
 // Rules-engine tests: targeted cases plus a seeded fuzz that checks invariants after every move.
 // Run: node --test test/rules.test.mjs     Replay a game: FUZZ_SEED=<seed> FUZZ_GAMES=1 node --test test/rules.test.mjs
-// FUZZ_ALL=1 also generates the crafted-type moves behind the skipped known-bug tests below.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { act, view, deal, endTurn, powerLine, handScore, val, newGame, setRandom } from "../src/rules.js";
+import { act, join, view, deal, endTurn, powerLine, handScore, val, newGame, setRandom } from "../src/rules.js";
 
 const GAMES = +(process.env.FUZZ_GAMES || 2000);
 const BASE_SEED = process.env.FUZZ_SEED !== undefined ? +process.env.FUZZ_SEED : 20240611;
-const FUZZ_ALL = process.env.FUZZ_ALL === "1";
 
 function mulberry32(a) {
   return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -216,42 +214,53 @@ test("view hides other hands, the deck and the held card; reveals everything at 
   assert.deepEqual(view(s, "p1", allOnline(s)).players[0].hand, s.players[0].hand);
 });
 
-/* ---------------- known rules bugs (skipped: reproduced, not fixed) ---------------- */
+/* ---------------- untrusted input and empty tables ---------------- */
 
-test("BUG jack with a non-numeric slot key throws instead of rejecting", { skip: "known bug: act throws RangeError on {type:'jack', a:[0,'length'], b:[1,0]}; Jack coordinates are not integer-checked (rules.js act/jack)" }, () => {
+test("a Jack with a non-integer slot key is rejected, not thrown on", () => {
   const s = table(2, { turn: 0, queue: [{ who: 0, power: "J" }] });
   assert.doesNotThrow(() => act(s, "p0", { type: "jack", a: [0, "length"], b: [1, 0] }));
 });
 
-test("BUG string player index bypasses the Cactus lock", { skip: "known bug: jack/ace compare m.pi / a[0] with === to the numeric cactusBy, so '0' targets the Cactus caller (rules.js act/jack, act/ace)" }, () => {
+test("string player indexes cannot bypass the Cactus lock", () => {
   const s = table(3, { turn: 1, cactusBy: 0, turnsLeft: 2, queue: [{ who: 1, power: "A" }] });
   assert.equal(typeof act(s, "p1", { type: "ace", pi: "0" }), "string", "Ace on the Cactus caller (as a string index) must be rejected");
   const j = table(3, { turn: 1, cactusBy: 0, turnsLeft: 2, queue: [{ who: 1, power: "J" }] });
   assert.equal(typeof act(j, "p1", { type: "jack", a: ["0", 0], b: [2, 0] }), "string");
 });
 
-test("BUG Ace/Queen with a non-index pi throws", { skip: "known bug: {type:'ace', pi:'length'} reaches t.hand.push on a number and throws TypeError (rules.js act/ace, act/queen)" }, () => {
+test("Ace and Queen with a non-index pi are rejected, not thrown on", () => {
   const s = table(3, { turn: 1, queue: [{ who: 1, power: "A" }] });
   assert.doesNotThrow(() => act(s, "p1", { type: "ace", pi: "length" }));
   const q = table(3, { turn: 1, queue: [{ who: 1, power: "Q" }] });
   assert.doesNotThrow(() => act(q, "p1", { type: "queen", pi: "length", si: 0 }));
 });
 
-test("BUG a table everyone left can never start again", { skip: "known bug: when the last player leaves, hostId/chooserId keep the departed pid, so a later joiner can never deal (rules.js act/leave reassigns only while players remain)" }, () => {
+test("a table everyone left can be joined and started again", () => {
   const s = seat(1);
   ok(s, "p0", { type: "leave" });
-  s.players.push({ id: "q1", name: "Q1", hand: [], ready: false, peeked: [], total: 0 });
-  s.players.push({ id: "q2", name: "Q2", hand: [], ready: false, peeked: [], total: 0 });
+  assert.equal(join(s, "q1", "Q1"), undefined);
+  assert.equal(join(s, "q2", "Q2"), undefined);
+  assert.equal(s.hostId, "q1");
   setRandom(mulberry32(2));
   const r = act(s, "q1", { type: "start" }, new Set(["q1", "q2"]));
   assert.ok(typeof r !== "string", `a joiner should be able to deal: ${r}`);
 });
 
+test("join keeps its messages and rejoin renames", () => {
+  const s = seat(2);
+  assert.equal(join(s, "p0", "  "), "Enter a name first.");
+  assert.equal(join(s, "p0", "Zed"), undefined);
+  assert.equal(s.players[0].name, "Zed");
+  s.status = "play";
+  assert.equal(join(s, "new", "N"), "A round is under way. You can join when it ends.");
+  assert.equal(join(s, "p1", "Y"), undefined);
+  assert.equal(s.players.length, 2);
+});
+
 /* ---------------- fuzz ---------------- */
 
 const JUNK = [-1, 0, 1, 2, 3, 4, 5, 1.5, "1", "0", null, undefined, NaN, 99, true, false, {}, [], "length", Infinity, -0];
-// Strings/objects as player or slot keys hit the skipped known bugs above, so they are opt-in.
-const KEYISH = JUNK.filter((x) => FUZZ_ALL || x === null || (typeof x !== "string" && typeof x !== "object"));
+const KEYISH = JUNK;
 const TYPES = ["draw", "take", "cactus", "swap", "discard", "skip", "jack", "queen", "ace", "match", "skipTurn", "peek", "ready", "setPeek", "start", "leave", "", 5, null, {}, "__proto__", "constructor"];
 const pick = (r, a) => a[Math.floor(r() * a.length)];
 
@@ -297,7 +306,7 @@ function randomMove(g, r) {
   const s = g.s, ids = s.players.map((p) => p.id), n = s.players.length;
   const idx = () => (r() < 0.6 ? Math.floor(r() * (n + 1)) : pick(r, KEYISH));
   const slot = () => (r() < 0.6 ? Math.floor(r() * 6) : pick(r, KEYISH));
-  let pid = r() < 0.75 ? pick(r, ids) : pick(r, ["ghost", "", ids[0] + "x"]);
+  let pid = r() < 0.75 && ids.length ? pick(r, ids) : pick(r, ["ghost", "", ids[0] + "x"]);
   if (r() < 0.5) {
     const sm = sensible(g, r, 0.05);
     if (sm) {
@@ -310,13 +319,13 @@ function randomMove(g, r) {
       return [pid, m];
     }
   }
-  const m = { type: pick(r, TYPES) };
+  const m = { type: r() < 0.08 ? "join" : pick(r, TYPES) };
+  if (m.type === "join") m.name = pick(r, ["Ann", "", "  ", "x".repeat(40), null, 5]);
   if (r() < 0.8) m.si = slot();
   if (r() < 0.6) m.pi = idx();
   if (r() < 0.5) { m.a = [idx(), slot()]; m.b = r() < 0.2 ? m.a : [idx(), slot()]; }
   if (r() < 0.15) m.a = pick(r, [null, 5, [], [0]]);
   if (r() < 0.2) m.n = pick(r, [-3, 0, 1, 2, 3, 4, 9, 2.5, "3", null]);
-  if (m.type === "leave" && n <= 1 && !FUZZ_ALL) m.type = "ready"; // emptying the table hits the skipped "everyone left" bug
   return [pid, m];
 }
 
@@ -369,7 +378,7 @@ function applyMove(g, pid, m) {
   const callerSnap = s.cactusBy !== null && s.status === "play" ? JSON.stringify(s.players[s.cactusBy].hand) : null;
   const leaverHand = m?.type === "leave" ? s.players.find((p) => p.id === pid)?.hand : null;
   let res;
-  try { res = act(s, pid, m, g.online); } catch (e) { throw new Error(`act threw on ${JSON.stringify(m)} by ${pid}: ${e.message}`); }
+  try { res = m?.type === "join" ? join(s, pid, m.name) : act(s, pid, m, g.online); } catch (e) { throw new Error(`act threw on ${JSON.stringify(m)} by ${pid}: ${e.message}`); }
   stats.steps++;
   if (typeof res === "string") {
     stats.rejected++;
@@ -436,6 +445,22 @@ function anyAccepted(g) {
   return false;
 }
 
+// Everyone leaves (the host last or first, at random), then strangers sit down and must be able to deal.
+function emptyAndRefill(g, rng) {
+  const s = g.s;
+  while (s.players.length) applyMove(g, pick(rng, s.players).id, { type: "leave" });
+  const k = 1 + Math.floor(rng() * 3);
+  for (let i = 0; i < k + 1; i++) {
+    assert.equal(applyMove(g, "late" + i, { type: "join", name: "L" + i }), undefined);
+    assert.equal(s.hostId, "late0", "first joiner of an empty table hosts");
+    assert.equal(s.chooserId, "late0");
+  }
+  g.online = allOnline(s);
+  assert.equal(applyMove(g, "late1", { type: "start" }), "The last round's winner deals.");
+  assert.equal(applyMove(g, "late0", { type: "start" }), undefined);
+  assert.equal(s.status, "peek");
+}
+
 function runGame(seed) {
   const rng = mulberry32(seed);
   setRandom(rng);
@@ -474,6 +499,7 @@ function runGame(seed) {
     }
     g.allOnline = true;
   }
+  if (s.status === "roundEnd" && rng() < 0.5) emptyAndRefill(g, rng);
   stats.games++;
 }
 

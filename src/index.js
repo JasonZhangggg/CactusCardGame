@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import INDEX_HTML from "../public/index.html";
 import CLIENT_JS from "../public/client.js.txt";
-import { act, view, ensureDeck, cleanName, log, newGame } from "./rules.js";
+import { act, join, view, ensureDeck, cleanName, newGame } from "./rules.js";
 
 // One Durable Object per table code. It holds the whole game and sends each
 // player a personal view, so nobody's browser ever receives other hidden cards.
@@ -75,12 +75,8 @@ export class Game extends DurableObject {
       return this.broadcast();
     }
     if (m.type === "join") {
-      const name = cleanName(m.name);
-      if (!name) return this.send(ws, { type: "error", msg: "Enter a name first." });
-      const p = s.players.find((x) => x.id === pid);
-      if (p) p.name = name;
-      else if (!(s.status === "lobby" || s.status === "roundEnd")) return this.send(ws, { type: "error", msg: "A round is under way. You can join when it ends." });
-      else { s.players.push({ id: pid, name, hand: [], ready: false, peeked: [], total: 0 }); log(s, `${name} sat down.`); }
+      const err = join(s, pid, m.name);
+      if (err) return this.send(ws, { type: "error", msg: err });
     } else {
       const online = new Set(this.ctx.getWebSockets().map((w) => w.deserializeAttachment()?.pid).filter(Boolean));
       const r = act(s, pid, m, online);
