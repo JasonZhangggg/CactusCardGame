@@ -200,6 +200,7 @@ details.rules b{color:var(--text);font-weight:600}
 .turnbar.yours{background:var(--sage);border-color:var(--sage);color:#fff}
 .turnbar .who{display:flex;align-items:center;gap:8px;font-weight:600;font-size:17px;letter-spacing:-.01em;min-width:0;flex-shrink:1;white-space:nowrap}
 .turnbar .who .tag{flex:none}
+.turnbar .who>span:not(.tag):not(.av){min-width:0;overflow:hidden;text-overflow:ellipsis}
 .turnbar .who .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .order{display:flex;align-items:center;gap:2px;margin-left:auto;min-width:0;max-width:55%;overflow:hidden;flex-shrink:0}
 .order .step{display:inline-flex;padding:2px;border-radius:50%;transition:opacity .2s ease,box-shadow .2s ease;opacity:.45}
@@ -219,7 +220,7 @@ details.rules b{color:var(--text);font-weight:600}
 .plate .you{font-weight:500;color:var(--faint);flex:none}
 .plate .tag{flex:0 25 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;display:inline-block;line-height:1.5}
 .seat .plate{max-width:calc(var(--cw-opp) * 2 + 64px)}
-.mine .plate{max-width:100%}
+.mine .plate{max-width:max(9rem,calc(var(--hand-cols,2) * (var(--cw-me) + 10px) + 20px))}
 .plate.click{position:relative}
 .plate.click::after{content:"";position:absolute;inset:-9px -4px}
 .plate.click{cursor:pointer;border-color:var(--sage);color:var(--sage-deep)}
@@ -233,7 +234,7 @@ details.rules b{color:var(--text);font-weight:600}
 .opps[data-n="7"],.opps[data-n="8"],.opps[data-n="9"],.opps[data-n="10"],.opps[data-n="11"]{--cw-opp:32px;gap:6px 8px}
 .opps[data-n="7"] .seat,.opps[data-n="8"] .seat,.opps[data-n="9"] .seat,.opps[data-n="10"] .seat,.opps[data-n="11"] .seat{padding:5px 6px 7px}
 
-.zone{display:flex;justify-content:center;align-items:flex-start;gap:clamp(18px,5vw,56px);margin-block:auto}
+.zone{display:flex;flex-wrap:wrap;justify-content:center;align-items:flex-start;gap:10px clamp(18px,5vw,56px);margin-block:auto}
 .center{flex:none;display:grid;grid-template-columns:repeat(2,auto);gap:14px clamp(12px,3vw,22px);justify-items:center;margin-top:calc(var(--plate-h) + 10px)}
 .center .held{grid-column:1/-1}
 .pile-col{display:flex;flex-direction:column;align-items:center;gap:9px}
@@ -250,7 +251,7 @@ details.rules b{color:var(--text);font-weight:600}
 .held .card{rotate:-3deg;translate:0 -4px}
 .held.yours .pile-label{color:var(--sage-deep)}
 
-.mine{min-width:0;display:flex;flex-direction:column;align-items:center;gap:10px;padding:0 10px 10px;border-radius:16px;border:1px solid transparent;transition:background-color .2s ease,border-color .2s ease}
+.mine{display:flex;flex-direction:column;align-items:center;gap:10px;padding:0 10px 10px;border-radius:16px;border:1px solid transparent;transition:background-color .2s ease,border-color .2s ease}
 .mine.turn .plate{border-color:var(--sage)}
 .mine .hand{gap:10px}
 
@@ -271,7 +272,22 @@ details.rules b{color:var(--text);font-weight:600}
 .actions.mid{justify-content:center}
 /* round end: the results sit beside your revealed hand */
 .play.ended .zone{align-items:center;flex-wrap:wrap}
-.play.tall .dock{position:static}
+/* opponents in their compact form: one short row per hand */
+.play.compact .seat{padding:4px 5px 5px;gap:4px}
+.play.compact .seat .hand{grid-template-columns:repeat(4,auto);gap:3px}
+.play.compact .seat .hand .card{--w:calc(var(--cw-opp) * var(--opp-k,1) * .8)}
+.play.compact .opps{gap:4px 6px}
+.play.compact .seat .plate{font-size:11px;height:22px}
+.play.compact .seat .plate .av{width:18px;height:18px;font-size:9px}
+.play.tight .prompt .hint{display:none}
+.play.tight .dock{padding-block:8px;gap:7px}
+.play.tight .mine,.play.tight .mine .hand{gap:4px}
+.play.tight .zone{row-gap:4px}
+/* tightest round end: the winner line and each hand's points beside it; the full table is in Scores */
+.play.tight .results .rows{display:none}
+.play.tight .results{padding:8px 10px;gap:5px}
+.play.tight .results h2{font-size:16px}
+.play.tight .seat .score{font-size:13px}
 .ask-timer{position:absolute;left:0;right:0;bottom:0;height:3px}
 .ask-timer i{position:absolute;inset:0;background:var(--sage-deep);transform-origin:left;animation:drain 6s linear forwards}
 @keyframes drain{to{transform:scaleX(0)}}
@@ -323,6 +339,10 @@ details.rules b{color:var(--text);font-weight:600}
 
 /* side */
 .side{display:flex;flex-direction:column;gap:14px;min-width:0}
+.sheet-head{display:none}
+.sidebtn{display:none;position:relative}
+.sidebtn.unread::after{content:"";position:absolute;top:6px;right:6px;width:8px;height:8px;border-radius:50%;background:var(--sage-deep)}
+.scrim{display:none}
 .side .panel:not(.rules){padding:16px 18px}
 .side h3.label{margin-bottom:10px}
 .board{display:flex;flex-direction:column}
@@ -390,13 +410,15 @@ body.offline .play .card{filter:grayscale(.5)}
   .btn{min-height:44px;padding:0 15px}
   .btn.small{min-height:34px;padding:0 10px}
   .game{padding:8px 8px 32px;gap:14px}
-  .play{min-height:calc(100dvh - var(--hdr) - 16px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));padding:8px;border-radius:18px;justify-content:flex-start}
+  body.app .game{padding-bottom:8px}
+  body.app .brand span{display:none}
+  .play{padding:8px;border-radius:18px}
   .turnbar{min-height:38px;padding:4px 5px 4px 11px}
   .turnbar .who{font-size:15px}
   .order .av{width:20px;height:20px;font-size:10px}
   .plate{font-size:12px}
   .plate .av{width:20px;height:20px;font-size:10px}
-  .zone{gap:16px}
+  .zone{gap:8px 16px}
   .center{gap:10px 10px}
   .opps{gap:6px 6px}
   .seat{padding:6px 7px 8px;gap:5px}
@@ -405,7 +427,7 @@ body.offline .play .card{filter:grayscale(.5)}
   .mine .hand{gap:8px}
   .pile-col{gap:5px}
   .pile-label{font-size:10px;letter-spacing:.08em}
-  .dock{position:sticky;bottom:8px;padding:10px 12px;gap:9px;z-index:5}
+  .dock{padding:10px 12px;gap:9px}
   .prompt .title{font-size:15px}
   .prompt .hint{font-size:13px}
   .actions .btn{flex:1 1 auto}
@@ -428,9 +450,9 @@ body.offline .play .card{filter:grayscale(.5)}
   :root{--hdr:44px;--gut:12px;--gap:8px;--plate-h:24px;--cw-opp:clamp(22px,6.5dvh,40px);--cw-me-max:84px;--pile-max:60px;--pile-k:.75}
   .brand span{font-size:18px}
   .game{grid-template-columns:minmax(0,1fr);padding:6px 8px 24px;gap:14px}
-  .play{display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-rows:auto auto minmax(0,1fr) auto;
-    grid-template-areas:"watch watch watch" "bar bar bar" "opps piles mine" "dock dock dock";align-items:center;gap:6px 18px;padding:8px;border-radius:18px;
-    min-height:calc(100dvh - var(--hdr) - 12px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+  body.app .game{padding-bottom:6px}
+  .play{display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-rows:auto auto 1fr auto;
+    grid-template-areas:"watch watch watch" "bar bar bar" "opps piles mine" "dock dock dock";align-items:center;gap:6px 18px;padding:8px;border-radius:18px}
   .watching{grid-area:watch}
   .turnbar{grid-area:bar;min-height:36px;padding:3px 5px 3px 11px}
   .turnbar .who{font-size:15px}
@@ -459,6 +481,26 @@ body.offline .play .card{filter:grayscale(.5)}
   .prompt .hint{font-size:12.5px}
 }
 /* touch screens: every tap target is at least 44px tall */
+/* In a game the app is exactly the screen. Nothing scrolls except the side panels and the lobby card. */
+body.app{height:100dvh;overflow:hidden}
+body.app .game{height:calc(100dvh - var(--hdr) - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));padding-bottom:16px;grid-template-rows:minmax(0,1fr);align-items:stretch}
+body.app .play{min-height:0;height:100%;overflow:hidden}
+body.app .play>*{flex:none}
+body.app .dock{margin-top:auto}
+body.app .side,body.app .lobby-col{min-height:0;overflow:auto;overscroll-behavior:contain}
+body.app .log{max-height:none}
+/* narrow screens: scores, table talk and rules live in a sheet behind a header button */
+@media (max-width:900px){
+  body.app .sidebtn{display:inline-flex}
+  body.app .side{position:fixed;left:0;right:0;bottom:0;z-index:97;max-height:min(82dvh,680px);background:var(--bg);border-top:1px solid var(--line);border-radius:20px 20px 0 0;
+    padding:12px 12px calc(16px + env(safe-area-inset-bottom,0px));transform:translateY(102%);visibility:hidden;transition:transform .32s var(--ease),visibility 0s linear .32s}
+  body.app.sheet .side{transform:none;visibility:visible;transition:transform .32s var(--ease)}
+  body.app .sheet-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 4px 0 6px}
+  body.app .sheet-head h2{font-size:16px;font-weight:600}
+  body.app .scrim{display:block;position:fixed;inset:0;z-index:96;background:rgba(27,32,29,.28);opacity:0;pointer-events:none;transition:opacity .25s ease}
+  body.app.sheet .scrim{opacity:1;pointer-events:auto}
+}
+@media (max-width:400px){body.app .chip{display:none}}
 @media (pointer:coarse){
   .btn,.btn.small{min-height:44px}
   .seg button{height:44px}
@@ -483,6 +525,7 @@ body.offline .play .card{filter:grayscale(.5)}
 </header>
 <main id="app"></main>
 <div id="layer" aria-hidden="true"></div>
+<div class="scrim" id="scrim" aria-hidden="true"></div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
 <script src="/client.js"></script>
 </body>

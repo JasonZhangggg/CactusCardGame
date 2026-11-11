@@ -43,7 +43,7 @@ let view = null;         // the current screen: { kind, root, update }
 let side = null;         // scoreboard, log and rules; persists across screens
 let lastFx = null, wasMyTurn = false, suppressClick = false, leftNote = null;
 let autoSit = null;      // { name, sent }: joined by code with a name, so take a seat as soon as the table allows
-const ui = { mode: null, sel: [], flash: {}, cactusAsk: false, cactusTimer: 0, leaveAsk: false, leaveTimer: 0, reveal: null, combo: 0, comboAt: 0, comboTimer: 0, buzzAt: 0, nudged: {}, titleFlash: 0 };
+const ui = { sheet: false, unread: false, seen: null, mode: null, sel: [], flash: {}, cactusAsk: false, cactusTimer: 0, leaveAsk: false, leaveTimer: 0, reveal: null, combo: 0, comboAt: 0, comboTimer: 0, buzzAt: 0, nudged: {}, titleFlash: 0 };
 const CACTUS_PATH = 'M14 27V8a2 2 0 0 1 4 0v19z M14 19h-4a2.5 2.5 0 0 1-2.5-2.5V12a1.5 1.5 0 0 1 3 0v4H14z M18 15h3.5v-4a1.5 1.5 0 0 1 3 0v4.5A2.5 2.5 0 0 1 22 18h-4z';
 
 /* ---------- tiny DOM kit ---------- */
@@ -85,7 +85,9 @@ function route() {
   clearTimeout(retryTimer);
   cancelDrag(); clearPending(false); closeReveal(true);
   S = null; L = null; view = null; side = null; lastFx = null; wasMyTurn = false; online = false;
-  Object.assign(ui, { mode: null, sel: [], flash: {}, cactusAsk: false, leaveAsk: false, phase: null });
+  Object.assign(ui, { mode: null, sel: [], flash: {}, cactusAsk: false, leaveAsk: false, phase: null, sheet: false, unread: false, seen: null });
+  document.body.classList.remove('app', 'sheet');
+  fitSig = '';
   document.body.classList.remove('offline');
   code = /^[A-Z0-9]{4,8}$/.test(hash) ? hash : null;
   renderHeader();
@@ -405,16 +407,19 @@ document.addEventListener('click', (e) => {
   if (card) return onTapCard(card);
   const seat = t.closest('[data-seat]');
   if (seat) return onTapSeat(+seat.dataset.seat, seat);
+  if (t.id === 'scrim') return closeSheet();
   const peek = t.closest('[data-peek]');
   if (peek) { if (L?.peekPick && !peek.disabled) send({ type: 'setPeek', n: +peek.dataset.peek }); return; }
   const b = t.closest('button[id]');
   if (!b) return;
   if (b.id === 'copyBtn' || b.id === 'inviteBtn') return invite();
+  if (b.id === 'sideBtn') return ui.sheet ? closeSheet() : openSheet();
+  if (b.id === 'sheetClose') return closeSheet();
   if (b.id === 'leaveBtn') return leave();
   onButton(b);
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { if (ui.reveal) return closeReveal(); if (drag) return cancelDrag(); if (ui.leaveAsk) return cancelLeave(); if (ui.cactusAsk) return cancelCactus(); if (ui.mode) return toggleMatch(); }
+  if (e.key === 'Escape') { if (ui.sheet) return closeSheet(); if (ui.reveal) return closeReveal(); if (drag) return cancelDrag(); if (ui.leaveAsk) return cancelLeave(); if (ui.cactusAsk) return cancelCactus(); if (ui.mode) return toggleMatch(); }
   if (e.key !== 'Enter' && e.key !== ' ') return;
   const card = e.target instanceof Element && e.target.closest('.card[data-anchor]');
   if (card) { e.preventDefault(); onTapCard(card); }
@@ -629,6 +634,7 @@ function renderHeader() {
     box.replaceChildren(
       h('span', { class: 'conn', id: 'conn', role: 'status', 'aria-live': 'polite' }),
       h('span', { class: 'chip', title: 'Table code' }, h('span', { class: 'chip-l', text: 'Table' }), h('b', { text: code })),
+      h('button', { class: 'btn small sidebtn', id: 'sideBtn', type: 'button', 'aria-controls': 'side', 'aria-expanded': 'false' }, 'Scores'),
       h('button', { class: 'btn small', id: 'copyBtn', type: 'button' }, 'Invite'),
       h('button', { class: 'btn small quiet', id: 'leaveBtn', type: 'button' }, 'Leave'));
   }
@@ -636,7 +642,13 @@ function renderHeader() {
   const lb = $('#leaveBtn');
   lb.setAttribute('aria-expanded', String(!!ui.leaveAsk)); // the confirm itself is in the instruction panel
   tog(lb, 'warn', ui.leaveAsk);
+  const sb = $('#sideBtn');
+  sb.setAttribute('aria-expanded', String(!!ui.sheet));
+  tog(sb, 'unread', ui.unread && !ui.sheet);
+  sb.setAttribute('aria-label', ui.unread && !ui.sheet ? 'Scores and table talk, new' : 'Scores and table talk');
 }
+function openSheet() { ui.sheet = true; ui.unread = false; document.body.classList.add('sheet'); renderHeader(); $('#side')?.focus({ preventScroll: true }); }
+function closeSheet() { if (!ui.sheet) return; ui.sheet = false; document.body.classList.remove('sheet'); renderHeader(); }
 function showLoading() {
   showScreen(h('div', { class: 'loading' }, staticCard('X', 'bob'), h('p', { text: `Finding table ${code}…` })));
 }
@@ -686,7 +698,8 @@ function rulesEl() {
 
 function buildSide() {
   const board = h('div', { class: 'board' }), logBox = h('div', { class: 'log' });
-  const root = h('aside', { class: 'side' },
+  const root = h('aside', { class: 'side', id: 'side', tabindex: '-1', 'aria-label': 'Scores and table talk' },
+    h('div', { class: 'sheet-head' }, h('h2', { text: 'Scores and table talk' }), h('button', { class: 'btn small quiet', id: 'sheetClose', type: 'button' }, 'Close')),
     h('section', { class: 'panel' }, h('h3', { class: 'label', text: 'Scores · lowest leads' }), board),
     h('section', { class: 'panel' }, h('h3', { class: 'label', text: 'Table talk' }), logBox),
     rulesEl());
@@ -699,6 +712,10 @@ function buildSide() {
         tog(row, 'me', i === S.you);
         setHTML(row, `${avatar(i, p.name)}<span class="nm">${esc(p.name)}</span><span class="tot">${p.total}</span>`);
       });
+      // While the sheet is closed, a new log line or score change puts a dot on its header button.
+      const seen = `${(S.log || []).length}:${(S.log || []).at(-1) || ''}:${S.players.map((p) => p.total).join(',')}`;
+      if (ui.seen !== null && seen !== ui.seen && !ui.sheet) { ui.unread = true; renderHeader(); }
+      ui.seen = seen;
       const top = logBox.scrollTop;
       setHTML(logBox, (S.log || []).slice().reverse().map((l) => `<div>${esc(l)}</div>`).join(''));
       logBox.scrollTop = top;
@@ -918,13 +935,14 @@ function render() {
   const kind = S.status === 'lobby' || (S.you < 0 && S.status === 'roundEnd') ? 'lobby' : 'table';
   if (!side) side = buildSide();
   let fresh = false;
-  if (!view || view.kind !== kind) { view = kind === 'lobby' ? buildLobby() : buildTable(); showScreen(view.root); fresh = true; }
+  if (!view || view.kind !== kind) { view = kind === 'lobby' ? buildLobby() : buildTable(); showScreen(view.root); fresh = true; fitSig = ''; }
+  document.body.classList.add('app');
   // A new phase (deal, play, round end) starts at the top, where the turn bar and results are.
   if (ui.phase && ui.phase !== S.status && scrollY > 0) scrollTo(0, 0);
   ui.phase = S.status;
   const before = fresh ? {} : capture();
   view.update();
-  if (kind === 'table') fitTable();
+  if (kind === 'table') fitTable(fresh);
   const myTurn = S.status === 'play' && S.turn === S.you;
   if (!ui.titleFlash) document.title = myTurn ? 'Your turn · Cactus' : S.status === 'peek' && S.you >= 0 && !S.players[S.you].ready ? 'Peek · Cactus' : 'Cactus';
   if (kind === 'table') animate(before, fresh);
@@ -938,32 +956,63 @@ function render() {
 
 // Shrinks my cards (and the piles with them) until the whole table, instruction panel included, fits the screen.
 // Hand size, opponents, results and the panel all take room, so this measures instead of guessing.
-const MIN_CARD = 30;
-// One "pressure" knob, so the search stays one-dimensional: my cards shrink first, opponents' cards join in past 40%.
-const sizesAt = (t, max) => ({ w: Math.round(max - t * (max - MIN_CARD)), k: 1 - 0.35 * Math.max(0, (t - 0.4) / 0.6) });
-function fitTable() {
+// The table is exactly the screen, so everything is sized to fit it: this measures instead of guessing.
+// My hand gets the largest card that fits, trying more columns before going below a comfortable tap size;
+// opponents scale with it, and with little room switch to a compact one-row form.
+const MIN_TAP = 40, MIN_CARD = 30;
+let fitSig = '';
+function fitTable(fresh) {
   const play = $('.play');
   if (!play || !S || view?.kind !== 'table') return;
-  play.style.removeProperty('--cw-me'); play.style.removeProperty('--opp-k');
-  play.classList.remove('tall');
-  if (S.you < 0 || !S.players[S.you].hand.length) return;
+  const me = S.you, n = me >= 0 ? S.players[me].hand.length : 0;
+  const hand = $('.mine .hand');
+  const fits = () => play.scrollHeight <= play.clientHeight + 1 && play.scrollWidth <= play.clientWidth + 1;
+  const sig = [innerWidth, innerHeight, S.status, S.phase, !!S.drawn, S.players.map((p) => p.hand.length).join('.'), me, L.title, L.hint, L.buttons.map((b) => b.label).join()].join('|');
+  if (sig === fitSig && fits()) return;
+  fitSig = sig;
   const max = parseFloat(getComputedStyle(play).getPropertyValue('--cw-me-max')) || 96;
-  const limit = innerHeight - (parseFloat(getComputedStyle(play.parentElement).paddingTop) || 0) + 1;
-  let top = 0;
-  for (let e = play; e; e = e.offsetParent) top += e.offsetTop;
-  const fitsAt = (t) => {
-    const { w, k } = sizesAt(t, max);
-    play.style.setProperty('--cw-me', w + 'px'); play.style.setProperty('--opp-k', k);
-    return top + play.offsetHeight <= limit;
+  const cards = fresh || calm() ? [] : [...play.querySelectorAll('.card[data-anchor]')];
+  const before = new Map(cards.map((c) => [c, c.getBoundingClientRect()]));
+  const was = [hand?.dataset.cols, play.classList.contains('compact'), play.style.getPropertyValue('--cw-me')].join();
+  // level 0: as designed; 1: opponents compact; 2: also the instruction keeps only its title (the tiniest screens).
+  const set = (cols, level, w) => {
+    play.classList.toggle('compact', level > 0);
+    play.classList.toggle('tight', level > 1);
+    if (hand) { hand.style.gridTemplateColumns = `repeat(${cols},auto)`; hand.dataset.cols = cols; }
+    play.style.setProperty('--hand-cols', cols);
+    play.style.setProperty('--cw-me', w + 'px');
+    play.style.setProperty('--opp-k', Math.max(0.6, w / max).toFixed(3));
+    return fits();
   };
-  if (fitsAt(0)) return;
-  // Truly too much to show: let it scroll, at sizes still easy to tap, with the panel in the flow so it covers nothing.
-  if (!fitsAt(1)) { play.classList.add('tall'); fitsAt(Math.min(1, (max - 44) / (max - MIN_CARD))); return; }
-  let lo = 1, hi = 0;
-  for (let i = 0; i < 7; i++) { const mid = (lo + hi) / 2; if (fitsAt(mid)) lo = mid; else hi = mid; }
-  fitsAt(lo);
+  const largest = (cols, level) => {
+    if (set(cols, level, max)) return max;
+    if (!set(cols, level, MIN_CARD)) return 0;
+    let lo = MIN_CARD, hi = max;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (set(cols, level, mid)) lo = mid; else hi = mid; }
+    return lo;
+  };
+  const colsList = [2, 3, 4, 5, 6].filter((c) => c === 2 || c <= Math.ceil(n / 2));
+  let best = null;
+  for (const level of [0, 1, 2]) {
+    for (const cols of colsList) {
+      const w = largest(cols, level);
+      if (w > (best ? best.w + 2 : 0)) best = { cols, level, w };
+      if (best?.w === max) break;
+    }
+    if (best && best.w >= MIN_TAP) break;
+  }
+  best ||= { cols: colsList.at(-1), level: 2, w: MIN_CARD };
+  set(best.cols, best.level, best.w);
+  // Cards glide to their new size and place instead of jumping (flights started later take over their own cards).
+  if (cards.length && was !== [hand?.dataset.cols, best.level > 0, best.w + 'px'].join()) {
+    for (const c of cards) {
+      const a = before.get(c), b = c.getBoundingClientRect();
+      if (!a.width || !b.width || (Math.abs(a.left - b.left) < 1 && Math.abs(a.top - b.top) < 1 && Math.abs(a.width - b.width) < 1)) continue;
+      c.animate([{ transformOrigin: '0 0', transform: `translate(${a.left - b.left}px,${a.top - b.top}px) scale(${a.width / b.width})` }, { transformOrigin: '0 0', transform: 'none' }], { duration: 280, easing: EASE });
+    }
+  }
 }
-addEventListener('resize', () => { if (S && view?.kind === 'table') fitTable(); });
+addEventListener('resize', () => { if (S && view?.kind === 'table') { fitTable(); syncDrag(); } });
 
 /* ---------- motion ---------- */
 function capture() {
@@ -1155,10 +1204,12 @@ function flashTitle(text) {
 }
 
 /* ---------- Queen peek ---------- */
-function posName(si, n) {
-  if (n <= 4) return ['top left', 'top right', 'bottom left', 'bottom right'][si];
-  return `row ${Math.floor(si / 2) + 1}, ${si % 2 ? 'right' : 'left'}`;
+function posName(si, n, cols) {
+  if (cols === 2 && n <= 4) return ['top left', 'top right', 'bottom left', 'bottom right'][si];
+  if (cols === 2) return `row ${Math.floor(si / 2) + 1}, ${si % 2 ? 'right' : 'left'}`;
+  return `row ${Math.floor(si / cols) + 1}, card ${(si % cols) + 1} from the left`;
 }
+const colsOf = (pi) => { const box = q(`p:${pi}:0`)?.parentElement; return box ? getComputedStyle(box).gridTemplateColumns.split(' ').length : 2; };
 function showReveal(m) {
   closeReveal(true);
   const k = `${m.pi}:${m.si}`;
@@ -1167,10 +1218,11 @@ function showReveal(m) {
   const whose = m.pi === S?.you ? 'Your' : `${P?.name || 'Their'}'s`;
   const n = P?.hand.length || 4;
   const big = staticCard(m.card, 'big', true);
-  const map = h('span', { class: 'map', 'aria-hidden': 'true' }, Array.from({ length: n }, (_, i) => h('i', { class: i === m.si ? 'on' : P?.hand[i] ? '' : 'gone' })));
+  const cols = colsOf(m.pi);
+  const map = h('span', { class: 'map', 'aria-hidden': 'true', style: `grid-template-columns:repeat(${cols},8px)` }, Array.from({ length: n }, (_, i) => h('i', { class: i === m.si ? 'on' : P?.hand[i] ? '' : 'gone' })));
   const root = h('div', { class: 'reveal', role: 'dialog', 'aria-label': `${whose} card ${m.si + 1}: ${cardLabel(m.card)}` },
     h('div', { class: 'reveal-panel' },
-      h('p', { class: 'reveal-who' }, h('b', { text: `${whose} card ${m.si + 1}` }), h('span', { text: posName(m.si, n) })),
+      h('p', { class: 'reveal-who' }, h('b', { text: `${whose} card ${m.si + 1}` }), h('span', { text: posName(m.si, n, cols) })),
       big,
       h('p', { class: 'reveal-pos' }, map, h('span', { text: 'Only you can see this. Tap to close.' })),
       h('div', { class: 'reveal-bar' }, h('i'))));
