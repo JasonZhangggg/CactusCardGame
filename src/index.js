@@ -35,7 +35,7 @@ export class Game extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  nudgedAt = new Map(); // pid -> last successful nudge time; in memory only, fine to lose on hibernation
+  nudgeTimes = new Map(); // pid -> accepted nudge timestamps in the last second (flood cap); in memory only, fine to lose on hibernation
 
   send(ws, obj) { try { ws.send(JSON.stringify(obj)); } catch {} }
 
@@ -83,8 +83,10 @@ export class Game extends DurableObject {
       const to = nudgeTargets(s, pid, online);
       if (typeof to === "string") return this.send(ws, { type: "error", msg: to });
       const now = Date.now();
-      if (now - (this.nudgedAt.get(pid) ?? -Infinity) < 3000) return this.send(ws, { type: "error", msg: "Give them a second." });
-      this.nudgedAt.set(pid, now);
+      const recent = (this.nudgeTimes.get(pid) ?? []).filter((t) => now - t < 1000);
+      if (recent.length >= 10) return; // over the flood cap: drop silently
+      recent.push(now);
+      this.nudgeTimes.set(pid, recent);
       const from = s.players.findIndex((p) => p.id === pid);
       for (const w of socks) this.send(w, { type: "nudge", from, to });
       return;
