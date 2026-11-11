@@ -823,11 +823,11 @@ scenario('drag my card onto the discard pile to match, right and wrong', async (
     return el && el.getAttribute('aria-label');
   }, null, { timeout: 2500, polling: 30 }).then((h) => h.jsonValue()).catch(() => null);
   t.check(seen && /^2 of ♣/.test(seen), `opponent should see the wrong 2♣ face-up, saw ${JSON.stringify(seen)}`);
-  for (const p of [a, b]) await until(p, () => S.players[0].hand.length === 5, null, 3000, 'penalty card');
+  for (const p of [a, b]) await until(p, () => S.players[0].hand[0] !== null, null, 3000, 'penalty card');
   await waitToast(a, /penalty/i);
   eq((await st(a)).discardTop, '7D', 'discard unchanged by the wrong match');
   await sleep(1800);
-  eq(await handFaces(a, 0), ['', 'X', 'X', 'X', 'X'], 'slot 2 kept its card, the penalty card went to the end');
+  eq(await handFaces(a, 0), ['X', 'X', 'X', 'X'], 'slot 2 kept its card, the penalty card filled the empty slot 1');
 });
 
 scenario('Jack by drag: drop one card onto another', async (t) => {
