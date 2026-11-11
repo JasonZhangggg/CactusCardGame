@@ -565,7 +565,7 @@ scenario('spectator mid-round cannot act, can sit at round end', async (t) => {
 scenario('9 players: two decks, no horizontal overflow at 390px', async (t) => {
   const ps = await setup(t, 9, { mobile: [4] });
   const s = await st(ps[0]);
-  eq(s.deckCount, 108 - 36 - 1, 'two 54-card decks minus 36 dealt minus 1 discard');
+  eq(s.deckCount, 108 - 36, 'two 54-card decks minus 36 dealt; the discard pile starts empty');
   const phone = ps[4];
   const overflow = () => phone.page.evaluate(() => ({ sw: document.documentElement.scrollWidth, bw: document.body.scrollWidth, w: innerWidth }));
   let o = await overflow();
