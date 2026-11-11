@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import INDEX_HTML from "../public/index.html";
 import CLIENT_JS from "../public/client.js.txt";
+import SOUND_JS from "../public/sound.js.txt";
+import SOUNDS_HTML from "../public/sounds.html";
 import { act, join, nudgeTargets, view, ensureDeck, cleanName, newGame } from "./rules.js";
 
 // One Durable Object per table code. It holds the whole game and sends each
@@ -15,6 +17,8 @@ export default {
       return env.GAMES.get(env.GAMES.idFromName(m[1])).fetch(req);
     }
     if (url.pathname === "/client.js") return new Response(CLIENT_JS, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" } });
+    if (url.pathname === "/sound.js") return new Response(SOUND_JS, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" } });
+    if (url.pathname === "/sounds") return new Response(SOUNDS_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
     if (url.pathname === "/" || url.pathname === "/index.html") return new Response(INDEX_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
     return new Response("Not found", { status: 404 });
   },

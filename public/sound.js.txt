@@ -1,0 +1,282 @@
+/* Cactus sound: every sound is synthesized with Web Audio. No files, no dependencies, one global: Sfx. */
+(function () {
+  'use strict';
+  const STORE = 'cactus.sound.muted';
+  const LEVEL = 0.7;
+  const MAX_VOICES = 14;
+  // G major pentatonic: every musical sound and every nudge-combo step agree with each other.
+  const SCALE = [392.0, 440.0, 493.88, 587.33, 659.26, 783.99, 880.0, 987.77, 1174.66];
+  const [G4, , B4, D5, E5, G5, , B5, D6] = SCALE;
+
+  /* ---------- building blocks: each works on any BaseAudioContext, live or offline ---------- */
+  const noiseBufs = new WeakMap();
+  function noiseBuffer(c) {
+    let b = noiseBufs.get(c);
+    if (!b) {
+      b = c.createBuffer(1, c.sampleRate, c.sampleRate);
+      const d = b.getChannelData(0);
+      let s = 0x2545f491;
+      for (let i = 0; i < d.length; i++) { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; d[i] = (s >>> 0) / 2147483648 - 1; }
+      noiseBufs.set(c, b);
+    }
+    return b;
+  }
+
+  // A voice is everything one play() builds, so it can be counted, stopped and disconnected as a unit.
+  function Voice(c, out, t, p) { this.c = c; this.out = out; this.t = t; this.p = p; this.end = t; this.nodes = []; }
+  Voice.prototype.keep = function (n) { this.nodes.push(n); return n; };
+  Voice.prototype.free = function () {
+    for (const n of this.nodes) { try { if (n.stop) n.stop(); } catch (e) {} try { n.disconnect(); } catch (e) {} }
+    this.nodes.length = 0;
+  };
+
+  // Linear attack, exponential fall, then a 4 ms linear tail to true zero so no voice ends on a step.
+  function env(v, t, a, peak, d, dest) {
+    const g = v.keep(v.c.createGain()), p = g.gain;
+    p.setValueAtTime(0, t);
+    p.linearRampToValueAtTime(peak, t + a);
+    p.exponentialRampToValueAtTime(peak * 1e-3, t + d - 0.004);
+    p.linearRampToValueAtTime(0, t + d);
+    g.connect(dest || v.out);
+    if (t + d > v.end) v.end = t + d;
+    return g;
+  }
+
+  function tone(v, o) {
+    const c = v.c, t = v.t + (o.at || 0), d = o.d;
+    const osc = v.keep(c.createOscillator());
+    osc.type = o.type || 'sine';
+    osc.frequency.setValueAtTime(o.f * v.p, t);
+    for (const [f, dt] of o.path || []) osc.frequency.exponentialRampToValueAtTime(f * v.p, t + dt);
+    let dest = env(v, t, o.a || 0.004, o.g, d, o.dest);
+    if (o.lp) { const lp = v.keep(c.createBiquadFilter()); lp.type = 'lowpass'; lp.frequency.value = o.lp; lp.Q.value = 0.5; lp.connect(dest); dest = lp; }
+    osc.connect(dest);
+    osc.start(t); osc.stop(t + d + 0.02);
+  }
+
+  function noise(v, o) {
+    const c = v.c, t = v.t + (o.at || 0), d = o.d;
+    const src = v.keep(c.createBufferSource());
+    src.buffer = noiseBuffer(c);
+    const fl = v.keep(c.createBiquadFilter());
+    fl.type = o.type || 'bandpass';
+    fl.frequency.setValueAtTime(o.f * v.p, t);
+    if (o.to) fl.frequency.exponentialRampToValueAtTime(o.to * v.p, t + (o.sweep || d));
+    fl.Q.value = o.q == null ? 1 : o.q;
+    src.connect(fl);
+    fl.connect(env(v, t, o.a || 0.002, o.g, d, o.dest));
+    src.start(t, Math.random() * 0.6); src.stop(t + d + 0.02);
+  }
+
+  function pan(v, from, to, dt) {
+    if (!v.c.createStereoPanner) return v.out;
+    const p = v.keep(v.c.createStereoPanner());
+    p.pan.setValueAtTime(from, v.t);
+    if (to != null) p.pan.linearRampToValueAtTime(to, v.t + dt);
+    p.connect(v.out);
+    return p;
+  }
+
+  // A soft mallet on a wooden bar: sine body, the 4th partial a marimba bar has, and a tiny felt contact.
+  function mallet(v, at, f, g, d) {
+    tone(v, { at, f, g, d, a: 0.003 });
+    tone(v, { at, f: f * 4, g: g * 0.12, d: d * 0.3, a: 0.002 });
+    noise(v, { at, f: f * 3, q: 2, g: g * 0.3, d: 0.02, a: 0.001 });
+  }
+
+  // Knuckle on a small wooden box: a fast pitch drop sells the hollow knock.
+  function knock(v, at, f, g) {
+    tone(v, { at, f: f * 1.6, path: [[f, 0.018]], g, d: 0.075, a: 0.0015 });
+    tone(v, { at, f: f * 2.7, g: g * 0.25, d: 0.025, a: 0.001 });
+    noise(v, { at, f: f * 3, q: 1.5, g: g * 0.6, d: 0.025, a: 0.001 });
+  }
+
+  /* ---------- the sound set ---------- */
+  const SOUNDS = {
+    tap(v) {
+      noise(v, { f: 2400, q: 1.4, g: 0.4, d: 0.035 });
+      tone(v, { f: 1500, path: [[1100, 0.012]], g: 0.06, d: 0.03, a: 0.002 });
+    },
+    deal(v) {
+      const j = 0.92 + Math.random() * 0.16; // each landing slightly different, so a deal never machine-guns
+      noise(v, { f: 3200 * j, q: 0.9, g: 0.48, d: 0.05 });
+      noise(v, { at: 0.004, type: 'lowpass', f: 700, q: 0.7, g: 0.28, d: 0.045 });
+    },
+    draw(v) { noise(v, { f: 1200, to: 3000, q: 1.1, g: 0.28, a: 0.03, d: 0.14 }); },
+    flip(v) {
+      noise(v, { f: 3400, q: 1.2, g: 0.2, d: 0.03 });
+      noise(v, { at: 0.032, f: 2300, q: 1, g: 0.3, d: 0.045 });
+    },
+    place(v) {
+      noise(v, { type: 'lowpass', f: 1100, q: 0.7, g: 0.45, d: 0.07, a: 0.003 });
+      tone(v, { f: 210, path: [[150, 0.05]], g: 0.21, d: 0.08, a: 0.003 });
+    },
+    swap(v) {
+      noise(v, { f: 1100, to: 2900, q: 1.2, g: 0.24, a: 0.03, d: 0.16, dest: pan(v, -0.5, 0.4, 0.16) });
+      noise(v, { f: 2900, to: 1100, q: 1.2, g: 0.24, a: 0.03, d: 0.16, dest: pan(v, 0.5, -0.4, 0.16) });
+      noise(v, { at: 0.15, type: 'lowpass', f: 1000, q: 0.7, g: 0.22, d: 0.06 });
+    },
+    peek(v) {
+      noise(v, { f: 900, to: 2600, q: 0.8, g: 0.1, a: 0.05, d: 0.16 });
+      mallet(v, 0.06, B5, 0.05, 0.2);
+    },
+    ace(v) {
+      noise(v, { f: 2800, to: 1300, q: 1, g: 0.26, a: 0.012, d: 0.13, dest: pan(v, -0.3, 0.3, 0.13) });
+      knock(v, 0.11, 700, 0.12);
+    },
+    match(v) {
+      noise(v, { f: 1700, q: 0.8, g: 0.55, d: 0.05, a: 0.001 });
+      noise(v, { type: 'lowpass', f: 500, q: 0.7, g: 0.3, d: 0.06, a: 0.001 });
+      tone(v, { f: 150, path: [[95, 0.05]], g: 0.18, d: 0.07, a: 0.002 });
+      mallet(v, 0.07, D5, 0.14, 0.2);
+      mallet(v, 0.13, G5, 0.17, 0.26);
+    },
+    miss(v) {
+      tone(v, { f: 140, path: [[85, 0.08]], g: 0.3, d: 0.12, a: 0.003 });
+      noise(v, { type: 'lowpass', f: 380, q: 0.7, g: 0.32, d: 0.07, a: 0.002 });
+      tone(v, { at: 0.09, type: 'triangle', f: 330, path: [[247, 0.14]], g: 0.13, d: 0.18, a: 0.012, lp: 900 });
+    },
+    turn(v) {
+      mallet(v, 0, D5, 0.3, 0.36);
+      mallet(v, 0.13, G5, 0.34, 0.46);
+    },
+    nudgeSend(v) {
+      noise(v, { f: 3000, q: 1, g: 0.18, d: 0.012, a: 0.001 });
+      tone(v, { f: G4 * 0.55, path: [[G4 * 1.12, 0.03], [G4, 0.075]], g: 0.5, d: 0.13, a: 0.002 });
+      tone(v, { type: 'triangle', f: G4 * 1.1, path: [[G4 * 2, 0.03]], g: 0.09, d: 0.06, a: 0.002 });
+    },
+    nudged(v) { knock(v, 0, 520, 0.24); knock(v, 0.13, 470, 0.21); },
+    cactus(v) {
+      knock(v, 0, 600, 0.12);
+      mallet(v, 0, E5, 0.2, 0.14);
+      mallet(v, 0.1, E5, 0.2, 0.14);
+      mallet(v, 0.2, B5, 0.26, 0.42);
+    },
+    win(v) {
+      [G4, B4, D5].forEach((f, i) => mallet(v, i * 0.075, f, 0.2, 0.2));
+      mallet(v, 0.225, G5, 0.26, 0.48);
+      mallet(v, 0.24, D6, 0.04, 0.3);
+    },
+    lose(v) {
+      mallet(v, 0, D5, 0.18, 0.2);
+      mallet(v, 0.13, B4, 0.18, 0.2);
+      tone(v, { at: 0.26, f: G4, path: [[G4 * 0.96, 0.35]], g: 0.2, d: 0.4, a: 0.004 });
+    },
+    error(v) {
+      tone(v, { type: 'triangle', f: 220, g: 0.16, d: 0.07, a: 0.004, lp: 700 });
+      tone(v, { at: 0.085, type: 'triangle', f: 208, g: 0.14, d: 0.08, a: 0.004, lp: 650 });
+    },
+    join(v) {
+      noise(v, { type: 'lowpass', f: 900, q: 0.7, g: 0.2, d: 0.06, a: 0.003 });
+      mallet(v, 0.03, G5, 0.12, 0.26);
+    },
+    drop(v) {
+      noise(v, { type: 'lowpass', f: 700, q: 0.7, g: 0.2, d: 0.045, a: 0.002 });
+      tone(v, { f: 180, g: 0.065, d: 0.05, a: 0.003 });
+    },
+    pickup(v) { noise(v, { f: 2800, to: 3600, q: 1, g: 0.15, d: 0.04, a: 0.006 }); },
+  };
+  const names = Object.freeze(Object.keys(SOUNDS));
+
+  function pitchOf(o) {
+    let p = Number.isFinite(o.pitch) && o.pitch > 0 ? Math.min(Math.max(o.pitch, 0.5), 2.5) : 1;
+    if (Number.isFinite(o.step)) p *= SCALE[Math.min(Math.max(Math.round(o.step), 0), SCALE.length - 1)] / SCALE[0];
+    return Math.min(p, 3);
+  }
+
+  // Builds one sound's graph into `dest` on any context at time `t`. Returns the Voice (with .end), or null.
+  function build(c, dest, name, t, opts) {
+    if (!Object.prototype.hasOwnProperty.call(SOUNDS, name)) return null;
+    const o = opts || {};
+    const gain = Number.isFinite(o.gain) ? Math.min(Math.max(o.gain, 0), 1.5) : 1;
+    if (gain <= 0) return null;
+    const vg = c.createGain();
+    vg.gain.value = gain;
+    vg.connect(dest);
+    const v = new Voice(c, vg, t, pitchOf(o));
+    v.keep(vg);
+    SOUNDS[name](v, o);
+    return v;
+  }
+
+  // Bus -> compressor that only bites when sounds stack -> output level. Returns the bus input.
+  function chain(c) {
+    const bus = c.createGain(), comp = c.createDynamicsCompressor(), out = c.createGain();
+    comp.threshold.value = -12; comp.knee.value = 6; comp.ratio.value = 12;
+    comp.attack.value = 0.002; comp.release.value = 0.12;
+    out.gain.value = LEVEL;
+    bus.connect(comp); comp.connect(out); out.connect(c.destination);
+    bus.out = out;
+    return bus;
+  }
+
+  // An engine owns a chain and a voice list on one context. The live Sfx uses one; tests make their own offline.
+  function engine(c) {
+    const input = chain(c), live = !('startRendering' in c), voices = [];
+    function play(name, opts) {
+      const o = opts || {};
+      const delay = Number.isFinite(o.delay) ? Math.min(Math.max(o.delay, 0), 5) : 0;
+      const t = c.currentTime + (live ? 0.005 : 0) + delay;
+      for (let i = voices.length - 1; i >= 0; i--) if (voices[i].end < c.currentTime) voices.splice(i, 1)[0].free();
+      // Past the cap, a new sound is dropped rather than cutting an old one off: nobody hears the 15th card.
+      if (voices.filter((v) => v.t <= t + 0.05 && v.end > t).length >= MAX_VOICES) return null;
+      const v = build(c, input, name, t, o);
+      if (!v) return null;
+      voices.push(v);
+      if (live) setTimeout(() => { const i = voices.indexOf(v); if (i >= 0) voices.splice(i, 1); v.free(); }, (v.end - c.currentTime) * 1000 + 120);
+      return v;
+    }
+    return { play, input, voices };
+  }
+
+  /* ---------- the live engine: one context, unlocked by the first gesture ---------- */
+  const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
+  let ctx = null, eng = null, muted = false;
+  try { muted = localStorage.getItem(STORE) === '1'; } catch (e) {}
+
+  function unlock() {
+    if (!AC) return;
+    try {
+      if (!ctx) {
+        // 'ambient' mixes with the player's own music and respects the iPhone silent switch.
+        try { if (navigator.audioSession) navigator.audioSession.type = 'ambient'; } catch (e) {}
+        ctx = new AC({ latencyHint: 'interactive' });
+        eng = engine(ctx);
+        eng.input.out.gain.value = muted ? 0 : LEVEL;
+        // Old iOS only unlocks after a buffer actually plays inside the gesture.
+        const s = ctx.createBufferSource(); s.buffer = ctx.createBuffer(1, 1, 22050); s.connect(ctx.destination); s.start(0);
+      }
+      if (ctx.state !== 'running') ctx.resume().catch(() => {});
+    } catch (e) {}
+  }
+  if (typeof window !== 'undefined') {
+    for (const ev of ['pointerdown', 'keydown', 'touchend']) window.addEventListener(ev, unlock, { capture: true, passive: true });
+    // iOS leaves the context 'interrupted' after the tab was hidden or a call came in.
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); });
+  }
+
+  function setMuted(m) {
+    muted = !!m;
+    try { localStorage.setItem(STORE, muted ? '1' : '0'); } catch (e) {}
+    try { if (eng) eng.input.out.gain.setTargetAtTime(muted ? 0 : LEVEL, ctx.currentTime, 0.015); } catch (e) {}
+    try { window.dispatchEvent(new CustomEvent('sfx:mute', { detail: { muted } })); } catch (e) {}
+    return muted;
+  }
+
+  window.Sfx = {
+    play(name, opts) {
+      try {
+        if (muted || !eng || ctx.state !== 'running') return;
+        eng.play(name, opts);
+      } catch (e) {}
+    },
+    get muted() { return muted; },
+    setMuted,
+    toggle() { return setMuted(!muted); },
+    names,
+    get state() { return !AC ? 'unsupported' : !ctx ? 'locked' : ctx.state; },
+    get voices() { return eng ? eng.voices.length : 0; },
+    // For tests and tools: build a sound or a whole engine on any context, e.g. an OfflineAudioContext.
+    build, chain, engine,
+  };
+})();

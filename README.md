@@ -44,6 +44,8 @@ The browser client is one classic script, so a second `function` with the same n
 npm run lint:client
 ```
 
+The sound engine (`public/sound.js.txt`, soundboard at `/sounds`) renders every sound offline in Chromium and checks level, length, clicks and clipping, plus unlock, mute persistence and voice cleanup. It runs against any dev server: `npx wrangler dev --port 8800` then `npm run test:sound` (or `node test/sound.test.cjs <url>`).
+
 ## Deploy
 
 ```bash
