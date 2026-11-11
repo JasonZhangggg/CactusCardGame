@@ -106,16 +106,17 @@ input:focus{outline:none;border-color:var(--sage-deep)}
 .card.sm .mini{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:.95;font-size:calc(var(--w)*.36);letter-spacing:-.04em}
 .card.sm .mini i{font-style:normal;font-size:.8em}
 .card.sm .pts{font-size:9px;padding:2px 4px}
-.card.back{background:var(--sage);border-color:var(--sage)}
-.card.back::before{content:"";position:absolute;inset:calc(var(--w)*.06);border-radius:calc(var(--w)*.06);box-shadow:inset 0 0 0 1px rgba(255,255,255,.55);
+.card.back,.card.facedown{background:var(--sage);border-color:var(--sage)}
+.card.facedown>*{visibility:hidden}
+.card.back::before,.card.facedown::before{content:"";position:absolute;inset:calc(var(--w)*.06);border-radius:calc(var(--w)*.06);box-shadow:inset 0 0 0 1px rgba(255,255,255,.55);
   background:repeating-linear-gradient(45deg,rgba(255,255,255,.13) 0 1px,transparent 1px 5px),repeating-linear-gradient(-45deg,rgba(255,255,255,.13) 0 1px,transparent 1px 5px)}
-.card.back::after{content:"";position:absolute;left:50%;top:50%;width:42%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%;background:var(--sage) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M14 27V8a2 2 0 0 1 4 0v19z M14 19h-4a2.5 2.5 0 0 1-2.5-2.5V12a1.5 1.5 0 0 1 3 0v4H14z M18 15h3.5v-4a1.5 1.5 0 0 1 3 0v4.5A2.5 2.5 0 0 1 22 18h-4z' fill='%23ffffff'/%3E%3C/svg%3E") center/72% no-repeat;box-shadow:0 0 0 calc(var(--w)*.03) var(--sage)}
+.card.back::after,.card.facedown::after{content:"";position:absolute;left:50%;top:50%;width:42%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%;background:var(--sage) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M14 27V8a2 2 0 0 1 4 0v19z M14 19h-4a2.5 2.5 0 0 1-2.5-2.5V12a1.5 1.5 0 0 1 3 0v4H14z M18 15h3.5v-4a1.5 1.5 0 0 1 3 0v4.5A2.5 2.5 0 0 1 22 18h-4z' fill='%23ffffff'/%3E%3C/svg%3E") center/72% no-repeat;box-shadow:0 0 0 calc(var(--w)*.03) var(--sage)}
 .card.empty{background:transparent;border:1px dashed var(--line-2);box-shadow:none}
 .card.me{--w:var(--cw-me)}
 .card.pile{--w:var(--cw-pile)}
 .card.big{--w:min(46vw,190px)}
 .card.big .pts{font-size:13px;padding:4px 9px}
-.card.drag{cursor:grab;touch-action:none}
+.card.drag,.pile-col.drag{cursor:grab;touch-action:none}
 .card.click{cursor:pointer;outline:2px solid var(--sage);outline-offset:2px;animation:pulse 1.6s var(--ease-io) infinite}
 @keyframes pulse{50%{outline-offset:5px;outline-color:rgba(127,156,128,.3)}}
 .card.press{transform:scale(.96)}

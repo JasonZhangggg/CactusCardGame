@@ -387,7 +387,8 @@ let pressed = null;
 document.addEventListener('pointerdown', (e) => {
   if (!(e.target instanceof Element)) return;
   if (ui.reveal && !e.target.closest('.reveal')) closeReveal();
-  const el = e.target.closest('.card[data-anchor]');
+  // The held card's column counts as the card: it may be mid-flip (nearly zero wide) when a quick finger lands.
+  const el = e.target.closest('.card[data-anchor]') || (e.target.closest('.pile-col.held') && q('held'));
   if (!el) return;
   pressed = el; el.classList.add('press');
   if (drag || (e.pointerType === 'mouse' && e.button !== 0)) return;
@@ -786,6 +787,7 @@ function buildTable() {
         paintCard(held, S.drawn, S.drawn !== 'X'); markCard(held);
         setText(heldLabel, myTurn ? 'You hold' : `${T?.name} holds`);
         tog(heldCol, 'yours', myTurn);
+        tog(heldCol, 'drag', L.drag.has('held'));
       } else { held.dataset.face = ''; held._was = undefined; }
       if (!holding && held.isConnected) held.remove(); else if (holding && !held.isConnected) heldCol.prepend(held);
 
@@ -873,6 +875,18 @@ function flip(el, delay = 0) {
   if (!el || calm()) return;
   el.animate([{ transform: 'perspective(600px) rotateY(90deg)', offset: 0 }, { transform: 'perspective(600px) rotateY(0)' }], { duration: 300, delay, easing: EASE, fill: 'backwards' });
 }
+// A card drawn from the deck travels face-down, then turns over in the drawer's hand.
+function turnOver(el, delay) {
+  if (!el || calm()) return;
+  el.classList.add('facedown');
+  setTimeout(() => {
+    const half = el.animate([{ transform: 'perspective(600px) rotateY(0)' }, { transform: 'perspective(600px) rotateY(90deg)' }], { duration: 130, easing: 'ease-in' });
+    half.onfinish = half.oncancel = () => {
+      el.classList.remove('facedown');
+      el.animate([{ transform: 'perspective(600px) rotateY(-90deg)' }, { transform: 'perspective(600px) rotateY(0)' }], { duration: 220, easing: EASE });
+    };
+  }, delay);
+}
 function slap(el, delay) {
   if (!el || calm()) return;
   el.animate([{ transform: 'scale(1.12) rotate(-4deg)' }, { transform: 'scale(.97) rotate(1deg)', offset: 0.6 }, { transform: 'none' }], { duration: 260, delay, easing: 'ease-out' });
@@ -918,7 +932,7 @@ function animate(before, fresh) {
       if (!el) return;
       moved.add(mv.to);
       fly(el, before[mv.from], n * 120 + (miss ? 1500 : 0));
-      if (mv.to === 'held' && el.dataset.face !== 'X') flip(el, 360);
+      if (mv.to === 'held' && mv.from === 'deck' && el.dataset.face !== 'X') turnOver(el, 420);
     });
     if (fx.kind === 'peek' && fx.by !== me) nudge(q(`p:${fx.pi}:${fx.si}`));
     if (fx.kind === 'match') {

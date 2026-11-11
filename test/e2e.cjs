@@ -31,13 +31,23 @@ class T {
   constructor(name) { this.name = name; this.players = []; this.soft = []; this.errors = []; this.live = true; }
   // Soft check: records a failure but keeps the scenario running, so one bug doesn't hide the next.
   check(cond, msg) { if (!cond) this.soft.push(msg); return !!cond; }
-  async player(label, { mobile = false, viewport } = {}) {
-    const opts = mobile ? { ...IPHONE } : { viewport: viewport || { width: 1280, height: 900 } };
+  // mobile: iPhone 13 (390x664 visible), viewport overrides its size. gate: lets the test cut the WebSocket.
+  async player(label, { mobile = false, viewport, gate = false } = {}) {
+    const opts = mobile ? { ...IPHONE, ...(viewport ? { viewport } : {}) } : { viewport: viewport || { width: 1280, height: 900 } };
     const ctx = await browser.newContext(opts);
     // Google Fonts is an external dependency; stub it so a sandboxed network can't produce console noise.
     await ctx.route(/fonts\.(googleapis|gstatic)\.com/, (r) => r.fulfill({ status: 200, contentType: 'text/css', body: '' }));
+    const p = { label, ctx, mobile };
+    if (gate) {
+      // While blocked, every connection attempt is closed before it reaches the server.
+      p.gate = { blocked: false, socks: [] };
+      await ctx.routeWebSocket(/\/ws\//, (ws) => {
+        if (p.gate.blocked) return void ws.close().catch(() => {});
+        p.gate.socks.push({ ws, server: ws.connectToServer() });
+      });
+    }
     const page = await ctx.newPage();
-    const p = { label, ctx, page, mobile };
+    p.page = page;
     page.on('pageerror', (e) => { if (this.live) this.errors.push(`[${label}] pageerror: ${e.message}`); });
     page.on('console', (m) => { if (this.live && m.type() === 'error') this.errors.push(`[${label}] console.error: ${m.text()}`); });
     this.players.push(p);
@@ -97,12 +107,12 @@ async function joinByCode(p, code, name) {
 }
 
 // Seats n players (player 0 hosts), sets the peek count and deals. Returns players in seat order.
-async function setup(t, n, { peek = 0, mobile = [] } = {}) {
+async function setup(t, n, { peek = 0, mobile = [], viewport } = {}) {
   const ps = [];
-  ps.push(await t.player('P0', { mobile: mobile.includes(0) }));
+  ps.push(await t.player('P0', { mobile: mobile.includes(0), viewport: mobile.includes(0) ? viewport : undefined }));
   const code = await createTable(ps[0], 'P0');
   for (let i = 1; i < n; i++) {
-    ps.push(await t.player('P' + i, { mobile: mobile.includes(i) }));
+    ps.push(await t.player('P' + i, { mobile: mobile.includes(i), viewport: mobile.includes(i) ? viewport : undefined }));
     await joinByLink(ps[i], code, 'P' + i);
   }
   await until(ps[0], (n) => S.players.length === n, n, 6000, `${n} players seated`);
@@ -134,6 +144,44 @@ async function cactus(p) {
   eq((await st(p)).cactusBy, null, `[${p.label}] Cactus must not be called before the confirm`);
   await tap(p, '#cactusConfirmBtn');
   await until(p, () => S.cactusBy === S.you && S.turn !== S.you, null, 4000, 'cactus called');
+}
+
+/* ---------- drag helpers: mouse on desktop, real touch events (CDP) on phones ---------- */
+async function centerOf(p, sel) {
+  const loc = p.page.locator(sel).first();
+  await loc.scrollIntoViewIfNeeded().catch(() => {});
+  const b = await loc.boundingBox();
+  if (!b) throw new Fail(`[${p.label}] nothing to drag at ${sel}`);
+  return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+}
+async function touch(p, type, pt) {
+  p.cdp = p.cdp || (await p.ctx.newCDPSession(p.page));
+  await p.cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pt ? [{ x: pt.x, y: pt.y }] : [] });
+}
+async function dragStart(p, sel) {
+  const a = await centerOf(p, sel);
+  p.at = a;
+  if (p.mobile) await touch(p, 'touchStart', a);
+  else { await p.page.mouse.move(a.x, a.y); await p.page.mouse.down(); }
+}
+// Moves the pointer onto sel (or by an offset {dx, dy}) in small steps, like a finger would.
+async function dragMove(p, to, steps = 8) {
+  const b = typeof to === 'string' ? await centerOf(p, to) : { x: p.at.x + to.dx, y: p.at.y + to.dy };
+  for (let i = 1; i <= steps; i++) {
+    const pt = { x: p.at.x + ((b.x - p.at.x) * i) / steps, y: p.at.y + ((b.y - p.at.y) * i) / steps };
+    if (p.mobile) await touch(p, 'touchMove', pt); else await p.page.mouse.move(pt.x, pt.y);
+  }
+  p.at = b;
+}
+async function dragEnd(p) { if (p.mobile) await touch(p, 'touchEnd'); else await p.page.mouse.up(); }
+async function drag(p, from, to) { await dragStart(p, from); await dragMove(p, to); await dragEnd(p); }
+const ghosts = (p) => p.page.evaluate(() => document.querySelectorAll('#layer .ghost').length);
+// The play area (turn bar to actions) is fully on screen without scrolling, and nothing overflows sideways.
+async function fits(p, what) {
+  await p.page.evaluate(() => scrollTo(0, 0));
+  const m = await p.page.evaluate(() => ({ bottom: Math.ceil(document.querySelector('.play').getBoundingClientRect().bottom), h: innerHeight, sw: document.documentElement.scrollWidth, w: innerWidth }));
+  assert(m.bottom <= m.h, `[${p.label}] ${what}: play area ends at ${m.bottom}px, below the ${m.h}px viewport`);
+  assert(m.sw <= m.w, `[${p.label}] ${what}: page overflows sideways (${m.sw} > ${m.w})`);
 }
 
 async function closeAndExpectAway(t, host, gone, idx) {
@@ -239,6 +287,7 @@ scenario('take from discard then swap', async (t) => {
   await tap(b, '[data-anchor="discard"].click');
   await until(a, () => S.phase === 'decide', null, 3000, 'taken');
   eq(await face(a, 'held'), '7S', 'taken discard is public');
+  await until(b, () => S.phase === 'decide', null, 3000, 'taker got the state');
   eq(await face(b, 'held'), '7S', 'taker sees it');
   eq((await st(b)).discardTop, '9D', 'discard shows the card underneath');
   await tap(b, '[data-anchor="p:1:0"].click');
@@ -732,6 +781,206 @@ scenario('Cactus caller with the lowest or tied-lowest total draws no penalty', 
   for (const p of [a, b]) await until(p, () => S.status === 'roundEnd' && S.round === 2, null, 4000, 'round 2 end');
   s = await st(a);
   eq([s.last.scores, s.last.penalty, s.players[0].hand.length], [[10, 10], null, 4], 'tied-lowest caller: no penalty card');
+});
+
+/* ---------- direct manipulation, responsiveness and safety ---------- */
+scenario('drag the drawn card onto a slot to swap; an illegal drop snaps back (touch)', async (t) => {
+  const [a, b] = await setup(t, 2, { mobile: [1] });
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H'] });
+  await readyAll([a, b]);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(b, () => S.phase === 'decide', null, 3000, 'holding');
+  // Dropped on an opponent's card: not a legal target, so nothing is sent and the card goes back.
+  await dragStart(b, '[data-anchor="held"]');
+  await dragMove(b, '[data-anchor="p:1:0"]');
+  eq(await b.page.evaluate(() => [...document.querySelectorAll('.drop-ok')].map((e) => e.dataset.anchor).sort()), ['p:1:0', 'p:1:1', 'p:1:2', 'p:1:3'], 'my 4 cards highlight as drop targets');
+  await dragMove(b, '[data-anchor="p:0:0"]');
+  await dragEnd(b);
+  await sleep(500);
+  eq([(await st(b)).phase, await ghosts(b)], ['decide', 0], 'illegal drop: still holding, the card snapped back');
+  await drag(b, '[data-anchor="held"]', '[data-anchor="p:1:2"]');
+  await until(a, () => S.turn === 0 && S.discardTop === '8C', null, 3000, 'swap by drag lands, 8C on the discard');
+  assert((await st(a)).log.some((l) => /card 3/.test(l)), 'log names slot 3');
+  await sleep(300);
+  eq([await ghosts(b), await count(b, '.lifted')], [0, 0], 'drag leftovers cleaned up');
+});
+
+scenario('drag my card onto the discard pile to match, right and wrong', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: { 0: ['7D', '2C', '3C', '4C'], 1: H4[1] }, discard: ['10H', '7S'], next: ['5H', '9H'] });
+  await readyAll([a, b]);
+  await dragStart(a, '[data-anchor="p:0:0"]');
+  await dragMove(a, '[data-anchor="discard"]');
+  eq(await count(a, '[data-anchor="discard"].drop-hover'), 1, 'the pile lights up under the dragged card');
+  await dragEnd(a);
+  for (const p of [a, b]) await until(p, () => S.discardTop === '7D' && S.players[0].hand[0] === null, null, 3000, 'matched by drag');
+  await waitToast(b, /matched/i);
+  // A wrong guess: everyone sees the real card, then it goes home and a penalty card is added.
+  await drag(a, '[data-anchor="p:0:1"]', '[data-anchor="discard"]');
+  const seen = await b.page.waitForFunction(() => {
+    const el = [...document.querySelectorAll('body > .card')].find((e) => !e.classList.contains('back'));
+    return el && el.getAttribute('aria-label');
+  }, null, { timeout: 2500, polling: 30 }).then((h) => h.jsonValue()).catch(() => null);
+  t.check(seen && /^2 of ♣/.test(seen), `opponent should see the wrong 2♣ face-up, saw ${JSON.stringify(seen)}`);
+  for (const p of [a, b]) await until(p, () => S.players[0].hand.length === 5, null, 3000, 'penalty card');
+  await waitToast(a, /penalty/i);
+  eq((await st(a)).discardTop, '7D', 'discard unchanged by the wrong match');
+  await sleep(1800);
+  eq(await handFaces(a, 0), ['', 'X', 'X', 'X', 'X'], 'slot 2 kept its card, the penalty card went to the end');
+});
+
+scenario('Jack by drag: drop one card onto another', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['JC', '2C', '3C', '4C'] }, discard: ['10H'], next: ['9H'] });
+  await readyAll([a, b]);
+  await drawSwap(b, 0);
+  await until(b, () => S.phase === 'power' && S.power === 'J', null, 3000, 'jack power');
+  await dragStart(b, '[data-anchor="p:0:1"]');
+  await dragMove(b, '[data-anchor="p:1:3"]');
+  eq(await count(b, '.drop-ok'), 7, 'every other card on the table is a target');
+  await dragEnd(b);
+  await until(a, () => S.turn === 0 && S.phase === 'draw', null, 3000, 'jack done');
+  assert((await st(a)).log.some((l) => /swapped P0's card 2 with P1's card 4/.test(l)), 'log shows the dragged swap');
+});
+
+scenario("a drag in progress survives another player's move, and cancels cleanly if it becomes illegal", async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: { 0: ['7D', '2C', '3C', '4C'], 1: H4[1] }, discard: ['10H', '7S'], next: ['5H'] });
+  await readyAll([a, b]);
+  await dragStart(a, '[data-anchor="p:0:0"]');
+  await dragMove(a, { dx: 0, dy: -40 });
+  eq(await ghosts(a), 1, 'drag started');
+  await tap(b, '[data-anchor="deck"].click'); // P1's draw arrives on P0's screen mid-drag
+  await until(a, () => S.phase === 'decide', null, 3000, "P1's move arrived");
+  eq(await ghosts(a), 1, "the drag survived P1's move");
+  eq(await count(a, '[data-anchor="discard"].drop-ok'), 1, 'the pile is still a drop target');
+  await dragMove(a, '[data-anchor="discard"]');
+  await dragEnd(a);
+  await until(a, () => S.players[0].hand[0] === null, null, 3000, 'the surviving drag still matches');
+  // A state update takes the dragged card away: the drag cancels without sending anything.
+  await dragStart(a, '[data-anchor="p:0:1"]');
+  await dragMove(a, { dx: 0, dy: -40 });
+  eq(await ghosts(a), 1, 'second drag started');
+  await wsSend(b, { type: 'rig', hands: { 0: [null, null, '3C', '4C'] } });
+  await until(a, () => S.players[0].hand[1] === null, null, 3000, 'card removed under the drag');
+  await waitToast(a, /isn't possible any more/i);
+  await sleep(350);
+  eq([await ghosts(a), await count(a, '.lifted')], [0, 0], 'drag cancelled cleanly');
+  await dragMove(a, '[data-anchor="discard"]');
+  await dragEnd(a);
+  await sleep(300);
+  eq((await st(a)).discardTop, '7D', 'nothing was sent');
+});
+
+scenario('double tap on the deck sends one draw: instant feedback, no error', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H'] });
+  await readyAll([a, b]);
+  const before = (await st(b)).deckCount;
+  await b.page.evaluate(() => { const real = ws.send.bind(ws); window.__sent = []; ws.send = (m) => { window.__sent.push(JSON.parse(m).type); real(m); }; });
+  const sentAtOnce = await b.page.evaluate(() => { const d = document.querySelector('[data-anchor="deck"]'); d.click(); return d.classList.contains('sent'); });
+  assert(sentAtOnce, 'the deck shows the sent state in the same frame as the tap');
+  await b.page.locator('[data-anchor="deck"]').dblclick();
+  await until(b, () => S.phase === 'decide', null, 3000, 'drawn');
+  await sleep(800);
+  eq(await b.page.evaluate(() => window.__sent), ['draw'], 'exactly one draw sent for three quick taps');
+  eq((await st(b)).deckCount, before - 1, 'one card left the deck');
+  eq(await toasts(b), [], 'no error toast');
+  eq(await count(b, '.card.sent'), 0, 'sent state cleared once the server answered');
+});
+
+scenario('Cactus needs a confirm; cancelling leaves the game untouched', async (t) => {
+  const [a, b] = await setup(t, 2, { mobile: [1] });
+  await rig(a, { hands: H4, discard: ['KS'] });
+  await readyAll([a, b]);
+  await tap(b, '#cactusBtn');
+  const text = await b.page.textContent('.prompt');
+  assert(/last turn/i.test(text) && /penalty/i.test(text), `the confirm explains the consequence: ${text}`);
+  eq(await count(b, '#cactusConfirmBtn'), 1, 'confirm button shown');
+  await tap(b, '#cactusCancelBtn');
+  eq(await count(b, '#cactusConfirmBtn'), 0, 'confirm gone after cancel');
+  await sleep(300);
+  const s = await st(a);
+  eq([s.cactusBy, s.turn, s.phase], [null, 1, 'draw'], 'cancel: nothing happened');
+  await tap(b, '#cactusBtn');
+  await sleep(6600);
+  eq([await count(b, '#cactusConfirmBtn'), await count(b, '#cactusBtn')], [0, 1], 'the confirm cancels itself after a few seconds');
+  eq((await st(a)).cactusBy, null, 'still no Cactus');
+  await cactus(b);
+  await until(a, () => S.cactusBy === 1 && S.turn === 0, null, 3000, 'the confirmed call reaches the other player');
+});
+
+scenario('Queen reveal: big card for the peeker only, dismissed by a tap', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['QC', '2C', '3C', '4C'] }, discard: ['10H'], next: ['9H'] });
+  await readyAll([a, b]);
+  await drawSwap(b, 0);
+  await until(b, () => S.phase === 'power' && S.power === 'Q', null, 3000, 'queen power');
+  await tap(b, '[data-anchor="p:0:2"].click');
+  await b.page.waitForSelector('.reveal .card', { timeout: 3000 }).catch(() => { throw new Fail('no reveal overlay for the peeker'); });
+  const label = await b.page.textContent('.reveal');
+  assert(/P0's card 3/.test(label) && /bottom left/.test(label), `the reveal names whose card and where: ${label}`);
+  eq(await b.page.getAttribute('.reveal .card', 'aria-label'), '7 of ♦, 7 points', 'the reveal shows the peeked card');
+  eq(await face(b, 'p:0:2'), '7D', 'the table card exposes the face during the reveal');
+  await sleep(300);
+  eq(await count(a, '.reveal'), 0, 'the other player sees no reveal');
+  await b.page.locator('.reveal-panel').click();
+  await until(b, () => !document.querySelector('.reveal'), null, 1000, 'reveal dismissed by a tap');
+  await until(b, () => document.querySelector('[data-anchor="p:0:2"]').dataset.face === 'X', null, 1000, 'card face-down again');
+});
+
+scenario('a dropped connection shows Reconnecting and disables controls until it is back', async (t) => {
+  const a = await t.player('P0', { gate: true });
+  const code = await createTable(a, 'P0');
+  const b = await t.player('P1');
+  await joinByLink(b, code, 'P1');
+  await until(a, () => S.players.length === 2, null, 4000, 'two seated');
+  await tap(a, '[data-peek="0"]');
+  await until(a, () => S.peekCount === 0, null, 3000, 'peek 0');
+  await tap(a, '#startBtn');
+  await until(b, () => S.status === 'peek', null, 4000, 'dealt');
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H'] });
+  await readyAll([a, b]);
+  await drawSwap(b, 0);
+  await until(a, () => S.turn === 0, null, 3000, 'P0 to play');
+  eq(await count(a, '[data-anchor="deck"].click'), 1, 'deck tappable while online');
+  a.gate.blocked = true;
+  for (const s of a.gate.socks) { await s.ws.close().catch(() => {}); await s.server.close().catch(() => {}); }
+  await until(a, () => /Reconnecting/.test(document.querySelector('#conn')?.textContent || ''), null, 3000, 'Reconnecting status');
+  assert(/Reconnecting/.test(await a.page.textContent('.prompt')), 'the instruction says it is reconnecting');
+  eq(await count(a, '.card.click'), 0, 'no card is tappable while offline');
+  eq(await count(a, '.dock button:not([disabled])'), 0, 'action buttons disabled while offline');
+  await a.page.locator('[data-anchor="deck"]').click();
+  await sleep(200);
+  eq((await st(b)).phase, 'draw', 'a tap while offline sends nothing');
+  a.gate.blocked = false;
+  await until(a, () => !document.querySelector('#conn')?.textContent && document.querySelector('[data-anchor="deck"].click'), null, 8000, 'back online with controls live');
+  await waitToast(a, /back at the table/i);
+  await tap(a, '[data-anchor="deck"].click');
+  await until(a, () => S.phase === 'decide', null, 3000, 'can play again');
+});
+
+for (const n of [2, 4]) scenario(`phone 390x844: the play area fits without scrolling (${n} players)`, async (t) => {
+  const ps = await setup(t, n, { peek: 2, mobile: [1], viewport: { width: 390, height: 844 } });
+  const ph = ps[1];
+  await rig(ps[0], { hands: { 0: ['JC', '2C', '3C', '4C'], 1: ['5H', '6H', '7H', '8H'], 2: H4[2], 3: H4[1] }, discard: ['KS'], next: ['5S', '9D'] });
+  await tap(ph, '[data-anchor="p:1:0"].click');
+  await until(ph, () => S.players[1].hand[0] !== 'X', null, 3000, 'peeked');
+  await fits(ph, 'peek');
+  for (const p of [ps[0], ...ps.slice(2)]) await wsSend(p, { type: 'ready' });
+  await tap(ph, '[data-anchor="p:1:1"].click');
+  await tap(ph, '#readyBtn:not([disabled])');
+  await until(ph, () => S.status === 'play' && S.turn === 1, null, 4000, 'phone player first');
+  await fits(ph, 'my turn');
+  await tap(ph, '#cactusBtn');
+  await fits(ph, 'Cactus confirm');
+  await tap(ph, '#cactusCancelBtn');
+  await tap(ph, '[data-anchor="deck"].click');
+  await until(ph, () => S.phase === 'decide', null, 3000, 'holding');
+  await fits(ph, 'holding a card');
+  await drag(ph, '[data-anchor="held"]', '[data-anchor="p:1:3"]');
+  await until(ph, () => S.turn !== 1, null, 3000, 'swapped by touch drag');
+  await fits(ph, 'watching');
 });
 
 /* ---------- runner ---------- */
