@@ -722,8 +722,8 @@ function buildSide() {
   const root = h('aside', { class: 'side', id: 'side', tabindex: '-1', 'aria-label': 'Scores and table talk' },
     h('div', { class: 'sheet-head' }, h('h2', { text: 'Scores and table talk' }), h('button', { class: 'btn small quiet', id: 'sheetClose', type: 'button' }, 'Close')),
     h('section', { class: 'panel' }, h('h3', { class: 'label', text: 'Scores · lowest leads' }), board),
-    h('section', { class: 'panel' }, h('h3', { class: 'label', text: 'Table talk' }), logBox),
-    rulesEl());
+    rulesEl(),
+    h('section', { class: 'panel talk' }, h('h3', { class: 'label', text: 'Table talk' }), logBox));
   return {
     root,
     update() {

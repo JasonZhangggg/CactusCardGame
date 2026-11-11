@@ -360,7 +360,7 @@ details.rules b{color:var(--text);font-weight:600}
 .brow .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .brow .tot{font-weight:600;font-size:17px}
 .brow.me .nm::after{content:" · you";color:var(--faint);font-size:12px}
-.log{display:flex;flex-direction:column;gap:7px;max-height:260px;overflow:auto;overscroll-behavior:contain;font-size:13px;color:var(--dim);padding-right:4px}
+.log{display:flex;flex-direction:column;gap:7px;max-height:260px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line-2) transparent;font-size:13px;color:var(--dim);padding-right:4px}
 .log div:first-child{color:var(--text)}
 
 /* overlays */
@@ -497,11 +497,14 @@ body.app .play{min-height:0;height:100%;overflow:hidden}
 body.app .play>*{flex:none}
 body.app .dock{margin-top:auto}
 body.app .side,body.app .lobby-col{min-height:0;overflow:auto;overscroll-behavior:contain}
-body.app .log{max-height:none}
+/* Scores and How to play keep their size; Table talk takes the rest of the column and scrolls inside itself. */
+body.app .side>*{flex:none}
+body.app .side .talk{flex:1 1 0;min-height:180px;display:flex;flex-direction:column}
+body.app .side .talk .log{flex:1 1 0;min-height:0;max-height:none}
 /* narrow screens: scores, table talk and rules live in a sheet behind a header button */
 @media (max-width:900px){
   body.app .sidebtn{display:inline-flex}
-  body.app .side{position:fixed;left:0;right:0;bottom:0;z-index:97;max-height:min(82dvh,680px);background:var(--bg);border-top:1px solid var(--line);border-radius:20px 20px 0 0;
+  body.app .side{position:fixed;left:0;right:0;bottom:0;z-index:97;height:min(82dvh,680px);background:var(--bg);border-top:1px solid var(--line);border-radius:20px 20px 0 0;
     padding:12px 12px calc(16px + env(safe-area-inset-bottom,0px));transform:translateY(102%);visibility:hidden;transition:transform .32s var(--ease),visibility 0s linear .32s}
   body.app.sheet .side{transform:none;visibility:visible;transition:transform .32s var(--ease)}
   body.app .sheet-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 4px 0 6px}
