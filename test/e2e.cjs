@@ -1118,6 +1118,299 @@ scenario('nudge with reduced motion: the toast still shows and nothing is left m
   eq(await b.page.evaluate(() => [...document.querySelectorAll('.dock, .mine .hand, [data-who]')].filter((e) => e.style.transform).length), 0, 'nothing is left displaced');
 });
 
+/* ---------- sound ---------- */
+// Nobody can hear a test, so every page records what the client asks the engine to play, from before its scripts run.
+const SFX_RECORDER = () => {
+  window.__sfx = [];
+  let real;
+  Object.defineProperty(window, 'Sfx', {
+    configurable: true,
+    get: () => real,
+    set(v) {
+      const play = v.play;
+      v.play = function (name, opts) { window.__sfx.push({ name, opts: { ...(opts || {}) }, at: performance.now() }); return play.call(this, name, opts); };
+      real = v;
+    },
+  });
+};
+function heard(t) {
+  const player = t.player.bind(t);
+  t.player = async (label, o) => { const p = await player(label, o); await p.ctx.addInitScript(SFX_RECORDER); return p; };
+  return t;
+}
+const sfx = (p) => p.page.evaluate(() => window.__sfx.slice());
+const sfxOf = async (p, name) => (await sfx(p)).filter((x) => x.name === name);
+const sfxNames = async (p) => (await sfx(p)).map((x) => x.name);
+const sfxClear = (ps) => Promise.all(ps.map((p) => p.page.evaluate(() => (window.__sfx.length = 0))));
+const nOf = (list, name) => list.filter((x) => x === name).length;
+const delays = (xs) => xs.map((x) => x.opts.delay || 0);
+const rising = (xs) => xs.every((x, i) => i === 0 || x > xs[i - 1]);
+const end = (xs) => Math.max(0, ...delays(xs));
+
+scenario('sound: silent on load, a join chimes, a deal lands one sound per card on every page', async (t) => {
+  heard(t);
+  const a = await t.player('P0');
+  const code = await createTable(a, 'P0');
+  const b = await t.player('P1');
+  await b.page.goto(BASE + '#' + code);
+  await until(b, () => S && S.status === 'lobby', null, 8000, 'lobby shown');
+  await sleep(400);
+  eq(await sfxNames(b), [], 'nothing plays on page load');
+  await sfxClear([a]);
+  await sit(b, 'P1');
+  await until(a, () => S.players.length === 2, null, 4000, 'guest seated');
+  await sleep(200);
+  eq(await sfxNames(a), ['join'], 'the host hears the guest sit down, once');
+  await sfxClear([a, b]);
+  await tap(a, '#startBtn');
+  for (const p of [a, b]) await until(p, () => S && S.status === 'peek', null, 6000, 'deal');
+  await sleep(300);
+  for (const p of [a, b]) {
+    const d = delays(await sfxOf(p, 'deal'));
+    eq(d.length, 8, `[${p.label}] one deal sound per card dealt to the table`);
+    assert(rising(d), `[${p.label}] deal sounds are staggered with the flights: ${d}`);
+    assert(d[0] > 0.1 && d[0] < 0.4 && d[7] - d[0] > 0.25 && d[7] - d[0] < 0.4, `[${p.label}] each lands with its card (45 ms apart): ${d}`);
+  }
+  eq((await sfxNames(a)).filter((n) => n !== 'deal'), ['tap'], 'the dealer also hears the button, at once');
+});
+
+scenario('sound: the turn chime, a draw with its flip for the drawer only, and a swap that lands', async (t) => {
+  const [a, b] = await setup(heard(t), 2);
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H'] });
+  await sfxClear([a, b]);
+  await readyAll([a, b]);
+  await sleep(500);
+  eq((await st(a)).turn, 1, 'P1 starts');
+  eq(nOf(await sfxNames(b), 'turn'), 1, 'the player whose turn starts hears it once');
+  eq(nOf(await sfxNames(a), 'turn'), 0, 'the other player does not');
+  eq(nOf(await sfxNames(a), 'tap'), 1, 'Ready taps at once');
+
+  await sfxClear([a, b]);
+  await tap(b, '[data-anchor="deck"].click');
+  for (const p of [a, b]) await until(p, () => S.phase === 'decide', null, 3000, 'holding');
+  await sleep(300);
+  const bd = (await sfx(b)).filter((x) => x.name === 'draw' || x.name === 'flip');
+  eq(bd.map((x) => x.name), ['draw', 'flip'], 'the drawer hears the card leave the deck, then turn over');
+  assert(bd[1].opts.delay > bd[0].opts.delay + 0.3, `the flip waits for the card to arrive: ${delays(bd)}`);
+  const ad = (await sfx(a)).filter((x) => x.name === 'draw' || x.name === 'flip');
+  eq(ad.map((x) => x.name), ['draw'], 'others hear the draw but no flip (they never see the face)');
+  assert(ad[0].opts.gain < 1, "another player's draw is quieter");
+
+  await sfxClear([a, b]);
+  await tap(b, '[data-anchor="p:1:0"].click');
+  for (const p of [a, b]) await until(p, () => S.turn === 0, null, 3000, 'swap done');
+  await sleep(300);
+  const bs = await sfx(b), as = await sfx(a);
+  eq(bs.map((x) => x.name), ['place', 'place'], 'the swapper hears two cards settle: in the hand, then on the pile');
+  eq(as.map((x) => x.name), ['place', 'place', 'turn'], 'the next player hears the swap, then their turn');
+  assert(rising(delays(bs.filter((x) => x.name === 'place'))), 'the two landings are spaced');
+  assert(as.filter((x) => x.name === 'place').every((x) => x.opts.gain < 1), "another player's swap is quieter");
+  const turn = as.find((x) => x.name === 'turn');
+  assert(turn.opts.delay > end(as.filter((x) => x.name === 'place')) + 0.1, `the turn chime waits until the swap has landed: ${delays(as)}`);
+});
+
+scenario('sound: Jack swap for everyone, Queen peek for the peeker only, Ace for everyone', async (t) => {
+  const [a, b] = await setup(heard(t), 2);
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['JC', '2C', '3C', '4C'] }, discard: ['10H'], next: ['9H'] });
+  await readyAll([a, b]);
+  await drawSwap(b, 0);
+  await until(b, () => S.phase === 'power' && S.power === 'J', null, 3000, 'jack power');
+  await sfxClear([a, b]);
+  await tap(b, '[data-anchor="p:0:1"].click');
+  await tap(b, '[data-anchor="p:1:3"].click');
+  for (const p of [a, b]) await until(p, () => S.turn === 0 && S.phase === 'draw', null, 3000, 'jack done');
+  await sleep(300);
+  eq((await sfxNames(b)).filter((n) => n !== 'tap'), ['swap'], 'the Jack player hears one swap');
+  eq(nOf(await sfxNames(b), 'tap'), 2, 'each pick ticks at once');
+  eq(await sfxNames(a), ['swap', 'turn'], 'the other player hears the swap, then their turn');
+
+  await rig(a, { hands: { 0: ['QC', '2D', '3D', '4D'] }, next: ['9S'] });
+  await drawSwap(a, 0);
+  await until(a, () => S.phase === 'power' && S.power === 'Q', null, 3000, 'queen power');
+  await sfxClear([a, b]);
+  await tap(a, '[data-anchor="p:1:2"].click');
+  await until(a, () => !!document.querySelector('.reveal'), null, 3000, 'reveal shown');
+  await until(b, () => S.turn === 1, null, 3000, 'queen done');
+  await sleep(300);
+  eq(nOf(await sfxNames(a), 'peek'), 1, 'the peeker hears the peek');
+  eq(nOf(await sfxNames(b), 'peek'), 0, 'nobody else does: it is private');
+
+  await rig(a, { hands: { 1: ['AC', '2C', '3C', '4C'] }, next: ['3S', '9C'] });
+  await drawSwap(b, 0);
+  await until(b, () => S.phase === 'power' && S.power === 'A', null, 3000, 'ace power');
+  await sfxClear([a, b]);
+  await tap(b, '[data-anchor="p:0:0"].click');
+  for (const p of [a, b]) await until(p, () => S.players[0].hand.length === 5 && S.turn === 0, null, 3000, 'ace done');
+  await waitToast(a, /draw a card/i);
+  await sleep(200);
+  eq((await sfxNames(b)), ['ace'], 'the Ace player hears the ace');
+  eq((await sfxNames(a)), ['ace', 'turn'], 'the target hears the ace (not an error for its warning toast), then their turn');
+});
+
+scenario('sound: right and wrong matches are heard at the whole table', async (t) => {
+  const ps = await setup(heard(t), 3);
+  const [a] = ps;
+  await rig(a, { hands: { 0: ['7D', '2C', '3C', '4C'], 1: ['6C', '7C', '8C', '9C'], 2: ['2D', '3D', '4D', '5D'] }, discard: ['10H', '7S'], next: ['9H', '6H'] });
+  await readyAll(ps);
+  await sfxClear(ps);
+  await tap(a, '#matchBtn');
+  await tap(a, '[data-anchor="p:0:0"].click');
+  for (const p of ps) await until(p, () => S.discardTop === '7D', null, 3000, 'matched');
+  await sleep(300);
+  for (const p of ps) eq((await sfxNames(p)).filter((n) => n !== 'tap'), ['match'], `[${p.label}] a right match`);
+  await sfxClear(ps);
+  await tap(a, '#matchBtn');
+  await tap(a, '[data-anchor="p:0:1"].click');
+  for (const p of ps) await until(p, () => S.players[0].hand.length === 5, null, 3000, 'penalty');
+  await sleep(300);
+  for (const p of ps) {
+    const s = (await sfx(p)).filter((x) => x.name !== 'tap');
+    eq(s.map((x) => x.name), ['miss', 'place'], `[${p.label}] a wrong match, then its penalty card arriving`);
+    assert(s[1].opts.delay > 1.4, `[${p.label}] the penalty card sounds when it lands, after the wrong card went home: ${delays(s)}`);
+  }
+  eq(nOf(await sfxNames(a), 'error'), 0, 'the miss is not also an error');
+});
+
+scenario('sound: nudge combo climbs the scale, the target hears it only a few times', async (t) => {
+  const [a, b, c] = await nudgeTable(heard(t));
+  await sfxClear([a, b, c]);
+  // Mashing: five real clicks 120 ms apart, without waiting for the button's press animation to settle.
+  const at = await centerOf(a, '#nudgeBtn');
+  for (let i = 0; i < 5; i++) { await a.page.mouse.click(at.x, at.y); await sleep(120); }
+  await until(b, () => /×5$/.test(document.querySelector('#toasts .toast')?.textContent || ''), null, 4000, 'five nudges arrive');
+  await sleep(300);
+  const sends = await sfxOf(a, 'nudgeSend');
+  eq(sends.map((x) => x.opts.step), [0, 1, 2, 3, 4], 'five presses, five sends, each a step higher');
+  eq(nOf(await sfxNames(a), 'tap'), 0, 'the nudge button plays its own sound, not a tap too');
+  const got = nOf(await sfxNames(b), 'nudged');
+  assert(got >= 1 && got <= 3, `the target hears 1 to 3 knocks for five fast nudges, heard ${got}`);
+  eq(nOf(await sfxNames(c), 'nudged'), 0, 'a bystander hears no knock');
+});
+
+scenario('sound: Cactus on every page, then win for the winner and lose for the rest', async (t) => {
+  const [a, b] = await setup(heard(t), 2);
+  await rig(a, { hands: { 0: ['5S', '2S', '3S', '4S'], 1: ['KS', 'QS', 'JS', '10S'] }, discard: ['8H'], next: ['KD', '5C'] });
+  await readyAll([a, b]);
+  await sfxClear([a, b]);
+  await cactus(b);
+  await until(a, () => S.cactusBy === 1, null, 3000, 'cactus seen');
+  await sleep(300);
+  eq((await sfxNames(b)).filter((n) => n !== 'tap'), ['cactus'], 'the caller hears Cactus');
+  const as = await sfx(a);
+  eq(as.map((x) => x.name), ['cactus', 'turn'], 'the other player hears Cactus, then their turn');
+  assert(as[1].opts.delay >= 0.6, `the turn chime waits for the Cactus call to finish: ${delays(as)}`);
+  await sfxClear([a, b]);
+  await drawSwap(a, 0);
+  for (const p of [a, b]) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
+  await sleep(300);
+  eq((await st(a)).last.winners, [0], 'P0 won');
+  const an = await sfxNames(a), bn = await sfxNames(b);
+  eq([nOf(an, 'win'), nOf(an, 'lose')], [1, 0], 'the winner hears win');
+  eq([nOf(bn, 'win'), nOf(bn, 'lose')], [0, 1], 'the loser hears lose');
+  assert(nOf(bn, 'place') >= 1, "the beaten caller's penalty card is heard landing");
+});
+
+scenario('sound: a drag picks up and drops at once; a refused move is an error', async (t) => {
+  const [a, b] = await setup(heard(t), 2);
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H'] });
+  await readyAll([a, b]);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(b, () => S.phase === 'decide', null, 3000, 'holding');
+  await sleep(700);
+  await sfxClear([a, b]);
+  await dragStart(b, '[data-anchor="held"]');
+  await dragMove(b, { dx: 10, dy: 10 }, 3);
+  eq(await sfxNames(b), ['pickup'], 'the card is picked up under the finger');
+  await dragMove(b, '[data-anchor="p:1:2"]');
+  await dragEnd(b);
+  eq(await sfxNames(b), ['pickup', 'drop'], 'and dropped the moment it is let go, before the server answers');
+  for (const p of [a, b]) await until(p, () => S.turn === 0, null, 3000, 'swap done');
+  await sleep(300);
+  eq(await sfxNames(b), ['pickup', 'drop', 'place'], 'only the replaced card is heard landing on the pile: the dropped one already landed');
+  await sfxClear([b]);
+  await wsSend(b, { type: 'draw' });
+  await waitToast(b, /not your turn/i);
+  eq(await sfxNames(b), ['error'], 'an error toast sounds');
+});
+
+scenario('sound: a reload or a re-sent state mid-game is silent until something new happens', async (t) => {
+  const [a, b] = await setup(heard(t), 2);
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H'] });
+  await readyAll([a, b]);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(a, () => S.phase === 'decide', null, 3000, 'holding');
+  await a.page.reload();
+  await until(a, () => S && S.status === 'play' && S.phase === 'decide', null, 8000, 'back at the table');
+  await sleep(500);
+  eq(await sfxNames(a), [], 'nothing plays after a reload');
+  await sfxClear([b]);
+  await wsSend(b, { type: 'rig', hands: {} });
+  await sleep(500);
+  eq([await sfxNames(a), await sfxNames(b)], [[], []], 'a re-sent state plays nothing');
+  await tap(b, '[data-anchor="p:1:0"].click');
+  await until(a, () => S.turn === 0, null, 3000, 'swap done');
+  await sleep(300);
+  eq(await sfxNames(a), ['place', 'place', 'turn'], 'the next real move is heard');
+});
+
+scenario('sound: with reduced motion sounds still play, timed for the instant animations', async (t) => {
+  const [a, b] = await setup(heard(t), 2, { reduced: true });
+  const d = delays(await sfxOf(a, 'deal'));
+  eq(d.length, 8, 'one deal sound per card');
+  assert(rising(d) && d[0] === 0 && d[7] < 0.3, `a quick ripple with no flight to wait for: ${d}`);
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H'] });
+  await readyAll([a, b]);
+  await sfxClear([b]);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(b, () => S.phase === 'decide', null, 3000, 'holding');
+  await sleep(200);
+  const s = await sfx(b);
+  eq(s.map((x) => x.name), ['draw', 'flip'], 'draw and flip');
+  assert(s[1].opts.delay < 0.3, `the flip is not held back for a turn-over that does not run: ${delays(s)}`);
+});
+
+scenario('sound: the speaker toggle mutes the game, survives a reload and agrees with the soundboard (iPhone)', async (t) => {
+  const [a, b] = await setup(heard(t), 2, { mobile: [0] });
+  const btn = async (p) => p.page.evaluate(() => { const e = document.querySelector('#soundBtn'), r = e.getBoundingClientRect(); return { pressed: e.getAttribute('aria-pressed'), label: e.getAttribute('aria-label'), w: r.width, h: r.height, muted: Sfx.muted, visible: r.width > 0 && getComputedStyle(e).visibility !== 'hidden' }; });
+  let s = await btn(a);
+  assert(s.visible && s.w >= 44 && s.h >= 44, `the toggle is on screen and at least 44px: ${JSON.stringify(s)}`);
+  eq([s.pressed, s.muted, /mute/i.test(s.label)], ['false', false, true], 'sound starts on, and the label says what the button does');
+  assert(await a.page.evaluate(() => { const h = document.querySelector('.top'); return h.scrollWidth <= h.clientWidth && document.documentElement.scrollWidth <= innerWidth; }), 'the header still fits at phone width');
+  await tap(a, '#soundBtn');
+  s = await btn(a);
+  eq([s.pressed, s.muted], ['true', true], 'muted after one tap');
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H'] });
+  await sfxClear([a, b]);
+  await readyAll([a, b]);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(a, () => S.phase === 'decide', null, 3000, 'holding');
+  await tap(b, '[data-anchor="p:1:0"].click');
+  await until(a, () => S.turn === 0, null, 3000, 'swap done');
+  await sleep(300);
+  eq(await sfxNames(a), [], 'while muted nothing is played: no tap, draw, place or turn');
+  assert((await sfxNames(b)).includes('draw'), 'the other player, not muted, still hears the game');
+  await a.page.reload();
+  await until(a, () => S && S.status === 'play', null, 8000, 'back at the table');
+  s = await btn(a);
+  eq([s.pressed, s.muted], ['true', true], 'mute survives a reload');
+  // The soundboard in another tab shares the setting both ways.
+  const board = await a.ctx.newPage();
+  await board.goto(BASE + 'sounds');
+  eq(await board.textContent('#mute'), 'Sound off', 'the soundboard shows the game’s mute');
+  await board.tap('#mute');
+  await until(a, () => document.querySelector('#soundBtn').getAttribute('aria-pressed') === 'false' && !Sfx.muted, null, 3000, 'unmuting on the soundboard reaches the game');
+  await tap(a, '#soundBtn');
+  await board.reload();
+  eq(await board.textContent('#mute'), 'Sound off', 'muting in the game reaches the soundboard');
+  await board.close();
+  // The entry screen has the toggle, and How to play links to the soundboard.
+  await a.page.goto(BASE);
+  await a.page.waitForSelector('#nameIn');
+  s = await btn(a);
+  eq([s.visible, s.pressed], [true, 'true'], 'the toggle is on the entry screen too');
+  eq(await a.page.getAttribute('details.rules a[href="/sounds"]', 'href'), '/sounds', 'How to play links to the soundboard');
+});
+
 /* ---------- runner ---------- */
 (async () => {
   browser = await chromium.launch();
