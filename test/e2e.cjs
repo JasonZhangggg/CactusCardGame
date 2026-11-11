@@ -199,6 +199,28 @@ async function closeAndExpectAway(t, host, gone, idx) {
   }
 }
 
+/* ---------- card places: a slot's grid cell depends only on its index ---------- */
+// Where the player sees each slot of player pi's hand: {slot, row, col, face}, measured from the settled DOM
+// (card centres relative to the hand container, divided by the card pitch).
+const settle = (p) => p.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running'), null, { timeout: 4000, polling: 50 }).catch(() => {});
+async function cells(p, pi) {
+  await settle(p);
+  return p.page.evaluate((pi) => {
+    const els = [...document.querySelectorAll(`[data-anchor^="p:${pi}:"]`)];
+    if (!els.length) return [];
+    const box = els[0].parentElement, b = box.getBoundingClientRect(), cs = getComputedStyle(box);
+    const r0 = els[0].getBoundingClientRect();
+    const px = r0.width + (parseFloat(cs.columnGap) || 0), py = r0.height + (parseFloat(cs.rowGap) || 0);
+    return els.map((el) => {
+      const r = el.getBoundingClientRect(), x = (r.left + r.width / 2 - b.left - r0.width / 2) / px, y = (r.top + r.height / 2 - b.top - r0.height / 2) / py;
+      return { slot: +el.dataset.anchor.split(':')[2], row: Math.round(y), col: Math.round(x), off: Math.max(Math.abs(x - Math.round(x)), Math.abs(y - Math.round(y))), face: el.dataset.face };
+    }).sort((a, c) => a.slot - c.slot);
+  }, pi);
+}
+// The rule: slots 0-3 are the 2x2 base, then columns of two grow to the right.
+const cellOf = (si) => (si < 4 ? { row: si >> 1, col: si & 1 } : { row: si & 1, col: si >> 1 });
+const where = (cs) => cs.map((c) => `${c.slot}:${c.row},${c.col}`).join(' ');
+
 /* ---------- scenarios ---------- */
 const scenarios = [];
 const scenario = (name, fn, timeout = 90000) => scenarios.push({ name, fn, timeout });
@@ -1169,7 +1191,7 @@ scenario('phone: a big hand stays fully visible above the instruction panel (7 c
   await until(a, () => S.phase === 'decide', null, 3000, 'holding');
   await handVisible(a, '7 cards while I hold a card');
   await fits(a, '7 cards while I hold a card');
-  // A huge hand still fits the screen: more columns, nothing scrolls.
+  // A huge hand still fits the screen: it grows sideways in columns of two and shrinks, nothing scrolls.
   await rig(b, { hands: { 0: Array.from({ length: 16 }, () => '2D') } });
   await until(a, () => S.players[0].hand.length === 16, null, 3000, '16 cards');
   await sleep(400);
@@ -1415,7 +1437,7 @@ const MIN_TAP = 40;
 const plainHand = (k, off = 0) => Array.from({ length: k }, (_, i) => `${2 + ((i + off) % 9)}${'CDHS'[Math.floor((i + off) / 9) % 4]}`);
 // No document scrolling either way; my hand and the piles fully on screen and clear of the panel; every tappable card big enough;
 // at round end the results and every revealed hand on screen too.
-async function fitCheck(v, what, { piles = true, ended = false, min = MIN_TAP } = {}) {
+async function fitCheck(v, what, { piles = true, ended = false } = {}) {
   await v.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running'), null, { timeout: 3000, polling: 50 }).catch(() => {});
   const bad = await v.page.evaluate(({ piles, ended, min }) => {
     const out = [], d = document.documentElement, dock = document.querySelector('.dock').getBoundingClientRect();
@@ -1429,11 +1451,13 @@ async function fitCheck(v, what, { piles = true, ended = false, min = MIN_TAP } 
       else if (underDock(r)) out.push(`${id} under the panel`);
     });
     check('.mine .hand .card', 'my card');
+    const dk = document.querySelector('.dock').getBoundingClientRect(), pl = document.querySelector('.play').getBoundingClientRect();
+    if (!inside(dk) || dk.bottom > pl.bottom + 0.5) out.push(`the instruction panel is cut off (bottom ${Math.round(dk.bottom)}, play ends ${Math.round(pl.bottom)})`);
     if (piles) check('[data-anchor="deck"], [data-anchor="discard"]', 'pile');
     if (ended) { check('.results', 'results'); check('.seat .card', 'opponent card'); }
     document.querySelectorAll('.card.click').forEach((el) => { const r = el.getBoundingClientRect(); if (Math.min(r.width, r.height) < min - 0.5) out.push(`${el.dataset.anchor} tappable but only ${Math.round(r.width)}x${Math.round(r.height)}`); });
     return [...new Set(out)].slice(0, 6);
-  }, { piles, ended, min });
+  }, { piles, ended, min: MIN_TAP });
   eq(bad, [], `[${v.label}] ${what}`);
 }
 for (const n of [2, 4, 6, 10]) scenario(`the game is exactly the screen: ${n} players, hands of ${FIT_HANDS.join('/')} at ${FIT_VIEWS.length} sizes, in peek, play and round end`, async (t) => {
@@ -1454,9 +1478,7 @@ for (const n of [2, 4, 6, 10]) scenario(`the game is exactly the screen: ${n} pl
       await wsSend(ps[0], { type: 'rig', hands: { 1: plainHand(k, 3) } });
       for (const v of views) {
         await until(v, (k) => S.players[1].hand.length === k, k, 4000, `${k} cards`);
-        // The known limit: a 12-card hand with 6+ players on a 320x568 screen goes down to 34px wide cards.
-        const min = v.label.endsWith('320x568') && k === 12 && n >= 6 ? 34 : MIN_TAP;
-        await fitCheck(v, `${phase}, ${k} cards`, { ...opts, min });
+        await fitCheck(v, `${phase}, ${k} cards`, opts);
         if ((n === 10 && k === 12 && phase !== 'peek') || (n === 2 && k === 4 && v.label.includes('844x390'))) await shot(v, `fit-${n}p-${k}cards-${v.label.split('@')[1]}-${phase}`);
       }
     }
@@ -2002,6 +2024,187 @@ scenario('Cactus last turn: a matched Jack still queued when the round ends is d
   // Open rule question, pinned as today's behavior: the round ends and the queued matched Jack is dropped.
   eq([s.status, s.powers.length], ['roundEnd', 0], 'last-turn end with a matched Jack still queued')
 });
+
+/* ---------- card places never change: players remember where their cards are ---------- */
+// Every slot sits in the cell its index gives, measured on screen, with the empty slots as holes in their place.
+async function placesHold(p, pi, what) {
+  const cs = await cells(p, pi);
+  assert(cs.length >= 4, `[${p.label}] ${what}: P${pi}'s hand shows ${cs.length} cards`);
+  const bad = cs.filter((c) => c.off > 0.2 || c.row !== cellOf(c.slot).row || c.col !== cellOf(c.slot).col);
+  eq(where(bad), '', `[${p.label}] ${what}: P${pi}'s slots out of place (slot:row,col) in ${where(cs)}`);
+  return cs;
+}
+// A view of P1's seat at another screen size (tabs of one player stay in sync).
+async function seatView(t, ps, seat, w, h) {
+  const pid = await ps[seat].page.evaluate(() => localStorage.getItem('cactus-pid'));
+  const v = await t.player(`P${seat}@${w}x${h}`, { mobile: w < 900, viewport: { width: w, height: h } });
+  await v.ctx.addInitScript((id) => { try { localStorage.setItem('cactus-pid', id); } catch {} }, pid);
+  await v.page.goto(BASE + '#' + ps.code);
+  await until(v, (s) => S && S.you === s, seat, 8000, 'same seat');
+  return v;
+}
+const withHoles = (cards, holes) => cards.map((c, i) => (holes.includes(i) ? null : c));
+
+scenario('card places: slots 0-3 are a 2x2, then columns of two to the right; mine and opponents\', 4 to 12 slots, three screens', async (t) => {
+  const ps = await setup(t, 4, { mobile: [1], viewport: { width: 390, height: 844 } });
+  const views = [ps[1], await seatView(t, ps, 1, 320, 568), ps[0]];
+  await readyAll(ps);
+  for (const k of [4, 5, 6, 7, 9, 12]) {
+    // P2's hand has holes (a matched-away card leaves one); the last slot always holds a card, as the server trims.
+    await rig(ps[0], { hands: { 1: plainHand(k), 2: withHoles(plainHand(k, 5), k > 4 ? [1, k - 2] : [1]) } });
+    for (const v of views) {
+      await until(v, (k) => S.players[1].hand.length === k && S.players[2].hand.length === k, k, 3000, `${k} slots`);
+      await placesHold(v, 1, `${k} slots`);
+      const opp = await placesHold(v, 2, `${k} slots with holes`);
+      eq(opp.filter((c) => c.face === '').map((c) => c.slot), k > 4 ? [1, k - 2] : [1], `[${v.label}] the holes are outlined in their own places`);
+    }
+  }
+}, 120000);
+
+scenario('card places: no card moves through peek, play, matches, penalties, an Ace, a trim, the Scores sheet, rotating, resizing, round end, a join and the next deal', async (t) => {
+  const ps = await setup(t, 3, { peek: 2, mobile: [1], viewport: { width: 390, height: 844 } });
+  const [desk, ph] = ps;
+  await desk.page.setViewportSize({ width: 1280, height: 800 });
+  // P1 seen by P1 on the phone and by P0 at the desk; P2 seen by P1 as an opponent.
+  const look = async () => ({ mine: await cells(ph, 1), desk: await cells(desk, 1), opp: await cells(ph, 2) });
+  let last = null;
+  const kept = async (what) => {
+    for (const [v, pi] of [[ph, 1], [desk, 1], [ph, 2]]) await placesHold(v, pi, what);
+    const now = await look();
+    if (last) for (const k of Object.keys(now)) {
+      const was = new Map(last[k].map((c) => [c.slot, `${c.row},${c.col}`]));
+      const moved = now[k].filter((c) => was.has(c.slot) && was.get(c.slot) !== `${c.row},${c.col}`).map((c) => `slot ${c.slot}: ${was.get(c.slot)} -> ${c.row},${c.col}`);
+      eq(moved, [], `${what}: cards that moved (${k})`);
+    }
+    last = now;
+    return now;
+  };
+  await rig(desk, { hands: { 0: H4[0], 1: ['5H', '6H', '7H', '8H'], 2: H4[2] }, discard: ['KS'], next: ['9D', '9C', '9S', '9H'] });
+  await kept('peek');
+  await tap(ph, '[data-anchor="p:1:0"].click');
+  await until(ph, () => S.players[1].hand[0] !== 'X', null, 3000, 'peeked');
+  await kept('a peeked card');
+  for (const p of ps) await wsSend(p, { type: 'ready' });
+  await until(ph, () => S.status === 'play', null, 4000, 'play');
+  await kept('play starts');
+
+  await tap(ph, '#sideBtn');
+  await until(ph, () => document.body.classList.contains('sheet'), null, 2000, 'sheet open');
+  await kept('the Scores sheet open');
+  await tap(ph, '#sheetClose');
+  await kept('the Scores sheet closed');
+  await ph.page.setViewportSize({ width: 844, height: 390 });
+  await kept('phone turned on its side');
+  await ph.page.setViewportSize({ width: 390, height: 844 });
+  await kept('phone upright again');
+  await desk.page.setViewportSize({ width: 1000, height: 700 });
+  await kept('desktop window resized to 1000x700');
+
+  // A match leaves a hole in place; a wrong match fills the lowest hole, then adds a column; matching that card trims it.
+  await rig(desk, { hands: { 1: ['5H', 'KH', '7H', '8H'] }, next: ['2S', 'KC', '9D', '9C', '9S', '9H'] });
+  await kept('rigged');
+  await wsSend(ph, { type: 'match', si: 1 });
+  await until(ph, () => S.players[1].hand[1] === null, null, 3000, 'matched away');
+  const hole = (await kept('a card matched away')).mine[1];
+  eq([hole.face, hole.row, hole.col], ['', 0, 1], 'the hole is an empty outline where the card was');
+  await wsSend(ph, { type: 'match', si: 0 });
+  await until(ph, () => !!S.players[1].hand[1], null, 3000, 'penalty into the hole');
+  eq((await st(ph)).players[1].hand.length, 4, 'the penalty filled the hole');
+  await kept('a wrong match: the penalty fills the hole');
+  await wsSend(ph, { type: 'match', si: 2 });
+  await until(ph, () => S.players[1].hand.length === 5, null, 3000, 'penalty at the end');
+  await kept('a wrong match: the penalty starts a new column');
+  await wsSend(ph, { type: 'match', si: 4 });
+  await until(ph, () => S.players[1].hand.length === 4, null, 3000, 'trimmed');
+  await kept('the trailing empty column trimmed away');
+
+  // P0 plays an Ace at P1.
+  for (let i = 0; i < 4 && (await st(desk)).turn !== 0; i++) {
+    const s = await st(desk);
+    await wsSend(ps[s.turn], { type: 'draw' });
+    await until(desk, () => S.phase === 'decide', null, 3000, 'drawn');
+    await wsSend(ps[s.turn], { type: 'swap', si: 3 });
+    await until(desk, (tn) => S.turn !== tn, s.turn, 3000, 'swapped');
+    await kept(`P${s.turn} swapped a card`);
+  }
+  await rig(desk, { hands: { 0: ['AH', '2C', '3C', '4C'] }, next: ['9D', '6C', '9S', '9H'] });
+  await wsSend(desk, { type: 'draw' });
+  await until(desk, () => S.phase === 'decide', null, 3000, 'P0 holds');
+  await wsSend(desk, { type: 'swap', si: 0 });
+  await until(desk, () => S.power === 'A', null, 3000, 'Ace power');
+  await wsSend(desk, { type: 'ace', pi: 1 });
+  await until(ph, () => S.players[1].hand.length === 5, null, 3000, 'P1 draws from the Ace');
+  await kept('an Ace card received');
+
+  await wsSend(ps[(await st(desk)).turn], { type: 'cactus' });
+  await until(desk, () => S.cactusBy !== null, null, 3000, 'Cactus called');
+  for (let i = 0; i < 5; i++) {
+    const s = await st(desk);
+    if (s.status !== 'play') break;
+    await wsSend(ps[s.turn], { type: 'draw' });
+    await until(desk, () => S.phase === 'decide' || S.status !== 'play', null, 3000, 'drawn');
+    await wsSend(ps[s.turn], { type: 'swap', si: 2 });
+    await until(desk, (tn) => S.turn !== tn || S.status !== 'play', s.turn, 3000, 'swapped');
+  }
+  for (const p of ps) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
+  await sleep(1900); // past the Cactus banner
+  await kept('round end');
+  const late = await t.player('P3');
+  await joinByLink(late, ps.code, 'P3');
+  await until(ph, () => S.players.length === 4, null, 4000, 'P3 seated');
+  await kept('a player joins at round end');
+  const dealer = ps[(await st(desk)).last.winners[0]];
+  await tap(dealer, '#startBtn');
+  await until(ph, () => S.status === 'peek' && S.round === 2, null, 4000, 'the next deal');
+  await kept('the next round dealt');
+}, 180000);
+
+// Samples three of my cards every frame while something changes the table, then checks the motion a player sees:
+// no frame jumps more than a fraction of a card, and the cards never pass each other.
+async function smooth(p, what, act) {
+  await settle(p);
+  await p.page.evaluate(() => {
+    const me = S.you, t0 = performance.now();
+    window.__frames = [];
+    const tick = () => {
+      __frames.push([0, 1, 2].map((i) => { const r = document.querySelector(`[data-anchor="p:${me}:${i}"]`).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width }; }));
+      if (performance.now() - t0 < 1400) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await act();
+  await sleep(1500);
+  const f = await p.page.evaluate(() => __frames);
+  let jump = 0, order = 0, moving = 0;
+  for (let i = 1; i < f.length; i++) {
+    for (let k = 0; k < 3; k++) {
+      const step = Math.hypot(f[i][k].x - f[i - 1][k].x, f[i][k].y - f[i - 1][k].y) / Math.min(f[i][k].w, f[i - 1][k].w);
+      jump = Math.max(jump, step);
+    }
+    if (Math.hypot(f[i][0].x - f[i - 1][0].x, f[i][0].y - f[i - 1][0].y) + Math.abs(f[i][0].w - f[i - 1][0].w) >= 0.5) moving++;
+  }
+  for (const [c0, c1, c2] of f) if (!(c0.x < c1.x && c0.y < c2.y)) order++;
+  const a = f[0][0], z = f[f.length - 1][0];
+  assert(f.length > 40, `[${p.label}] ${what}: only ${f.length} frames sampled`);
+  assert(Math.abs(a.w - z.w) > 3 || Math.hypot(a.x - z.x, a.y - z.y) > 10, `[${p.label}] ${what}: nothing changed size or place, so nothing was tested`);
+  // Without the glide the cards jump one to two card widths in a single frame.
+  assert(jump <= 0.4, `[${p.label}] ${what}: a card jumped ${Math.round(jump * 100)}% of its width in one frame (${f.length} frames)`);
+  assert(moving >= 6, `[${p.label}] ${what}: the change took only ${moving} frames`);
+  eq(order, 0, `[${p.label}] ${what}: frames where slot 0 was not left of slot 1 and above slot 2`);
+}
+
+scenario('card places: when the table rescales, my cards glide there and never jump or cross (320x568, 4 players)', async (t) => {
+  const ps = await setup(t, 4, { mobile: [1], viewport: { width: 320, height: 568 } });
+  const ph = ps[1];
+  await readyAll(ps);
+  await smooth(ph, 'eight cards arrive', () => wsSend(ps[0], { type: 'rig', hands: { 1: plainHand(12) } }));
+  await placesHold(ph, 1, '12 slots');
+  await smooth(ph, 'back to four cards', () => wsSend(ps[0], { type: 'rig', hands: { 1: plainHand(4) } }));
+  await placesHold(ph, 1, '4 slots');
+  await smooth(ph, 'a fifth card starts a column', () => wsSend(ps[0], { type: 'rig', hands: { 1: plainHand(5) } }));
+  await placesHold(ph, 1, '5 slots');
+});
+
 
 /* ---------- runner ---------- */
 (async () => {

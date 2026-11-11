@@ -613,10 +613,18 @@ function markCard(el) {
   tog(el, 'sent', pending && pending.el === el);
   if (live) { el.tabIndex = 0; el.setAttribute('role', 'button'); } else { el.removeAttribute('tabindex'); el.removeAttribute('role'); }
 }
+// Players remember where each card sits, so a slot's place is fixed by its index alone, for every hand at every size:
+// slots 0-3 are the 2x2 base, then the hand grows to the right in columns of two. To fit, hands scale; they never re-wrap.
+const slotCell = (si) => (si < 4 ? { row: si >> 1, col: si & 1 } : { row: si & 1, col: si >> 1 });
+const handCols = (n) => Math.max(2, Math.ceil(n / 2));
 function syncHand(box, pi) {
   const p = S.players[pi];
-  box.dataset.rows = Math.max(2, Math.ceil(p.hand.length / 2));
-  syncList(box, p.hand.map((_, si) => si), (si) => newCard(`p:${pi}:${si}`, pi === S.you ? 'me' : 'sm'), (el, si) => {
+  box.parentElement.style.setProperty('--hand-cols', handCols(p.hand.length));
+  syncList(box, p.hand.map((_, si) => si), (si) => {
+    const el = newCard(`p:${pi}:${si}`, pi === S.you ? 'me' : 'sm'), c = slotCell(si);
+    el.style.gridArea = `${c.row + 1} / ${c.col + 1}`;
+    return el;
+  }, (el, si) => {
     const face = ui.flash[`${pi}:${si}`] || p.hand[si];
     paintCard(el, face, S.status === 'roundEnd' || (pi === S.you && !!face && face !== 'X'));
     markCard(el);
@@ -793,7 +801,7 @@ function buildTable() {
   const opps = h('div', { class: 'opps' });
   const deck = newCard('deck', 'pile'), disc = newCard('discard', 'pile'), held = newCard('held', 'pile');
   const deckLabel = h('span', { class: 'pile-label' }), discLabel = h('span', { class: 'pile-label disc' }), heldLabel = h('span', { class: 'pile-label held-l' });
-  const heldCol = h('div', { class: 'pile-col held' }, held, heldLabel);
+  const heldCol = h('div', { class: 'pile-col held' }, held, h('div', { class: 'held-space' }), heldLabel);
   const center = h('div', { class: 'center' },
     h('div', { class: 'pile-col' }, h('div', { class: 'stack deck' }, deck), deckLabel),
     h('div', { class: 'pile-col' }, h('div', { class: 'stack disc' }, disc), discLabel), heldCol);
@@ -867,7 +875,7 @@ function buildTable() {
         syncHand(hand, pi);
         const sc = ended && S.last ? S.last.scores[pi] : undefined;
         score.hidden = sc === undefined;
-        if (sc !== undefined) { setText(score, `${sc} pts`); tog(score, 'win', S.last.winners.includes(pi)); }
+        if (sc !== undefined) { setHTML(score, `${sc}<span class="u"> pts</span>`); tog(score, 'win', S.last.winners.includes(pi)); }
       });
 
       // piles
@@ -880,7 +888,9 @@ function buildTable() {
       setText(discLabel, L.tap.has('discard') ? 'Tap to take' : 'Discard');
       tog(discLabel, 'go', L.tap.has('discard'));
       const holding = playing && !!S.drawn;
-      heldCol.hidden = !holding;
+      // The held card's place stays taken while nobody holds one, so a draw never moves the table (or my hand) around.
+      tog(heldCol, 'idle', !holding);
+      if (!holding) setText(heldLabel, '\u00a0');
       if (holding) {
         paintCard(held, S.drawn, S.drawn !== 'X'); markCard(held);
         setText(heldLabel, myTurn ? 'You hold' : `${short(T?.name || '', 8)} holds`);
@@ -941,14 +951,14 @@ function render() {
   const kind = S.status === 'lobby' || (S.you < 0 && S.status === 'roundEnd') ? 'lobby' : 'table';
   if (!side) side = buildSide();
   let fresh = false;
-  if (!view || view.kind !== kind) { view = kind === 'lobby' ? buildLobby() : buildTable(); showScreen(view.root); fresh = true; fitSig = ''; }
+  if (!view || view.kind !== kind) { view = kind === 'lobby' ? buildLobby() : buildTable(); showScreen(view.root); fresh = true; fitSig = ''; fitNow = null; }
   document.body.classList.add('app');
   // A new phase (deal, play, round end) starts at the top, where the turn bar and results are.
   if (ui.phase && ui.phase !== S.status && scrollY > 0) scrollTo(0, 0);
   ui.phase = S.status;
   const before = fresh ? {} : capture();
   view.update();
-  if (kind === 'table') fitTable(fresh);
+  if (kind === 'table') fitTable();
   sound('state');
   const myTurn = S.status === 'play' && S.turn === S.you;
   if (!ui.titleFlash) document.title = myTurn ? 'Your turn · Cactus' : S.status === 'peek' && S.you >= 0 && !S.players[S.you].ready ? 'Peek · Cactus' : 'Cactus';
@@ -961,65 +971,85 @@ function render() {
   wasMyTurn = myTurn;
 }
 
-// Shrinks my cards (and the piles with them) until the whole table, instruction panel included, fits the screen.
-// Hand size, opponents, results and the panel all take room, so this measures instead of guessing.
 // The table is exactly the screen, so everything is sized to fit it: this measures instead of guessing.
-// My hand gets the largest card that fits, trying more columns before going below a comfortable tap size;
-// opponents scale with it, and with little room switch to a compact one-row form.
+// Hands keep their shape (see slotCell); only sizes change. My hand gets the largest card that fits, and when that
+// would be below a comfortable tap size the opponents' seats get plainer and their cards smaller first.
 const MIN_TAP = 40, MIN_CARD = 30;
-let fitSig = '';
-function fitTable(fresh) {
+// [level, opponent card scale]. Level 0: as designed; 1: plainer opponent seats; 2: also the instruction keeps only its title.
+const FIT_STEPS = [[0, 1], [1, 1], [1, 0.85], [1, 0.72], [1, 0.6], [2, 0.6], [2, 0.5]];
+let fitSig = '', fitNow = null;
+function fitTable() {
   const play = $('.play');
   if (!play || !S || view?.kind !== 'table') return;
-  const me = S.you, n = me >= 0 ? S.players[me].hand.length : 0;
-  const hand = $('.mine .hand');
+  const me = S.you;
   const fits = () => play.scrollHeight <= play.clientHeight + 1 && play.scrollWidth <= play.clientWidth + 1;
   const sig = [innerWidth, innerHeight, S.status, S.phase, !!S.drawn, S.players.map((p) => p.hand.length).join('.'), me, L.title, L.hint, L.buttons.map((b) => b.label).join()].join('|');
-  if (sig === fitSig && fits()) return;
-  fitSig = sig;
+  // Measured without transforms: a card in flight or a panel rising in would otherwise count as overflow.
+  play.classList.add('fitting');
+  try { if (sig !== fitSig || !fits()) { fitSig = sig; refit(play, fits); } } finally { play.classList.remove('fitting'); }
+}
+function refit(play, fits) {
   const max = parseFloat(getComputedStyle(play).getPropertyValue('--cw-me-max')) || 96;
-  const cards = fresh || calm() ? [] : [...play.querySelectorAll('.card[data-anchor]')];
-  const before = new Map(cards.map((c) => [c, c.getBoundingClientRect()]));
-  const was = [hand?.dataset.cols, play.classList.contains('compact'), play.style.getPropertyValue('--cw-me')].join();
-  // level 0: as designed; 1: opponents compact; 2: also the instruction keeps only its title (the tiniest screens).
-  const set = (cols, level, w) => {
+  const zone = $('.zone'), center = $('.center'), mine = $('.mine');
+  const set = (level, s, w) => {
     play.classList.toggle('compact', level > 0);
     play.classList.toggle('tight', level > 1);
-    if (hand) { hand.style.gridTemplateColumns = `repeat(${cols},auto)`; hand.dataset.cols = cols; }
-    play.style.setProperty('--hand-cols', cols);
     play.style.setProperty('--cw-me', w + 'px');
-    play.style.setProperty('--opp-k', Math.max(0.6, w / max).toFixed(3));
+    play.style.setProperty('--opp-k', (Math.max(0.6, w / max) * s).toFixed(3));
+    // Beside my hand the piles line up with its cards; once my hand wraps below them that offset is only wasted height.
+    zone.classList.remove('wrapped');
+    zone.classList.toggle('wrapped', !center.hidden && !mine.hidden && mine.getBoundingClientRect().top >= center.getBoundingClientRect().bottom - 1);
     return fits();
   };
-  const largest = (cols, level) => {
-    if (set(cols, level, max)) return max;
-    if (!set(cols, level, MIN_CARD)) return 0;
+  const largest = (level, s) => {
+    if (set(level, s, max)) return max;
+    if (!set(level, s, MIN_CARD)) return 0;
     let lo = MIN_CARD, hi = max;
-    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (set(cols, level, mid)) lo = mid; else hi = mid; }
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (set(level, s, mid)) lo = mid; else hi = mid; }
     return lo;
   };
-  const colsList = [2, 3, 4, 5, 6].filter((c) => c === 2 || c <= Math.ceil(n / 2));
+  // Plainer steps can win a lot (opponents' names beside their hands free a row), so keep looking until the cards are comfortable.
   let best = null;
-  for (const level of [0, 1, 2]) {
-    for (const cols of colsList) {
-      const w = largest(cols, level);
-      if (w > (best ? best.w + 2 : 0)) best = { cols, level, w };
-      if (best?.w === max) break;
-    }
-    if (best && best.w >= MIN_TAP) break;
+  for (const [level, s] of FIT_STEPS) {
+    const w = largest(level, s);
+    if (w > (best ? best.w + 2 : 0)) best = { level, s, w };
+    if (best && best.w >= Math.max(MIN_TAP, max * 0.7)) break;
   }
-  best ||= { cols: colsList.at(-1), level: 2, w: MIN_CARD };
-  set(best.cols, best.level, best.w);
-  // Cards glide to their new size and place instead of jumping (flights started later take over their own cards).
-  if (cards.length && was !== [hand?.dataset.cols, best.level > 0, best.w + 'px'].join()) {
-    for (const c of cards) {
-      const a = before.get(c), b = c.getBoundingClientRect();
-      if (!a.width || !b.width || (Math.abs(a.left - b.left) < 1 && Math.abs(a.top - b.top) < 1 && Math.abs(a.width - b.width) < 1)) continue;
-      c.animate([{ transformOrigin: '0 0', transform: `translate(${a.left - b.left}px,${a.top - b.top}px) scale(${a.width / b.width})` }, { transformOrigin: '0 0', transform: 'none' }], { duration: 280, easing: EASE });
-    }
-  }
+  best ||= { level: 2, s: 0.5, w: MIN_CARD };
+  // A few pixels are not worth resizing the table for (a hint one line shorter): keep the size that still fits.
+  if (fitNow && best.w <= fitNow.w + 3 && set(fitNow.level, fitNow.s, fitNow.w)) return;
+  set(best.level, best.s, best.w);
+  fitNow = best;
 }
-addEventListener('resize', () => { if (S && view?.kind === 'table') { fitTable(); syncDrag(); } });
+// A card whose place on screen changed without being played (its hand rescaled or recentred, the layout changed) glides
+// there from where it was. Measured before any flip starts and added on top of it, so a card turning over still travels.
+// Centres and heights only: a card mid-flip is narrow, not small.
+function planGlide(before) {
+  if (calm()) return () => {};
+  const plan = [];
+  for (const el of document.querySelectorAll('.hand .card[data-anchor]')) {
+    const a = before[el.dataset.anchor];
+    if (!a?.height || el._fly?.playState === 'running') continue;
+    el._glide?.cancel(); // a glide cut short was captured mid-way, so the new one starts from where the card was seen
+    const b = el.getBoundingClientRect();
+    if (!b.height) continue;
+    const dx = a.left + a.width / 2 - (b.left + b.width / 2), dy = a.top + a.height / 2 - (b.top + b.height / 2), s = a.height / b.height;
+    if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1 || Math.abs(s - 1) >= 0.01) plan.push([el, dx, dy, s]);
+  }
+  return (skip = new Set()) => {
+    for (const [el, dx, dy, s] of plan) {
+      if (skip.has(el.dataset.anchor)) continue;
+      el._glide = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s})` }, { transform: 'translate(0,0) scale(1)' }], { duration: 380, easing: 'cubic-bezier(.45,0,.3,1)', composite: 'add' });
+    }
+  };
+}
+addEventListener('resize', () => {
+  if (!S || view?.kind !== 'table') return;
+  const before = capture();
+  fitTable();
+  planGlide(before)();
+  syncDrag();
+});
 
 /* ---------- motion ---------- */
 function capture() {
@@ -1031,6 +1061,7 @@ function capture() {
 let flightZ = 0;
 function fly(el, src, delay = 0, dur = 420) {
   if (!el || !src || calm()) return;
+  el._glide?.cancel();
   const r = el.getBoundingClientRect();
   if (!r.width || !src.width) return;
   const dx = src.left - r.left, dy = src.top - r.top, s = src.width / r.width;
@@ -1041,7 +1072,7 @@ function fly(el, src, delay = 0, dur = 420) {
   const under = el._was !== undefined && el.closest('.stack') ? staticCard(el._was, 'pile under') : null;
   const stack = under && el.parentElement;
   if (under) { el.before(under); tog(stack, 'bare', !el._was); }
-  const a = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s}) rotate(-4deg)` }, { transform: 'none' }], { duration: dur, delay, easing: SPRING, fill: 'backwards' });
+  const a = el._fly = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s}) rotate(-4deg)` }, { transform: 'none' }], { duration: dur, delay, easing: SPRING, fill: 'backwards' });
   a.onfinish = a.oncancel = () => { el.style.zIndex = ''; if (under) { under.remove(); tog(stack, 'bare', !el.dataset.face); } };
 }
 function flip(el, delay = 0) {
@@ -1092,6 +1123,7 @@ function animate(before, fresh) {
   const nameOf = (i) => short(S.players[i]?.name || 'Someone');
   const cards = [...document.querySelectorAll('.card[data-anchor]')];
   if (lastFx === null) { lastFx = fx ? fx.n : 0; cards.forEach((el) => (el._was = undefined)); return; }
+  const glideRest = fresh ? null : planGlide(before);
   if (fx && fx.n !== lastFx) {
     lastFx = fx.n;
     if (fx.kind === 'deal') {
@@ -1135,6 +1167,7 @@ function animate(before, fresh) {
     if (fresh || was === undefined || moved.has(el.dataset.anchor) || !el.dataset.face) continue;
     flip(el, reveal ? 70 * n++ : 0);
   }
+  glideRest?.(moved);
   const myTurn = S.status === 'play' && S.turn === me;
   if (myTurn && !wasMyTurn && !calm()) $('.turnbar')?.animate([{ transform: 'scale(.97)', opacity: 0.6 }, { transform: 'none', opacity: 1 }], { duration: 320, easing: EASE });
 }
@@ -1213,12 +1246,11 @@ function flashTitle(text) {
 }
 
 /* ---------- Queen peek ---------- */
-function posName(si, n, cols) {
-  if (cols === 2 && n <= 4) return ['top left', 'top right', 'bottom left', 'bottom right'][si];
-  if (cols === 2) return `row ${Math.floor(si / 2) + 1}, ${si % 2 ? 'right' : 'left'}`;
-  return `row ${Math.floor(si / cols) + 1}, card ${(si % cols) + 1} from the left`;
+function posName(si) {
+  if (si < 4) return ['top left', 'top right', 'bottom left', 'bottom right'][si];
+  const { row, col } = slotCell(si);
+  return `${row ? 'bottom' : 'top'} row, card ${col + 1} from the left`;
 }
-const colsOf = (pi) => { const box = q(`p:${pi}:0`)?.parentElement; return box ? getComputedStyle(box).gridTemplateColumns.split(' ').length : 2; };
 function showReveal(m) {
   closeReveal(true);
   const k = `${m.pi}:${m.si}`;
@@ -1227,11 +1259,13 @@ function showReveal(m) {
   const whose = m.pi === S?.you ? 'Your' : `${P?.name || 'Their'}'s`;
   const n = P?.hand.length || 4;
   const big = staticCard(m.card, 'big', true);
-  const cols = colsOf(m.pi);
-  const map = h('span', { class: 'map', 'aria-hidden': 'true', style: `grid-template-columns:repeat(${cols},8px)` }, Array.from({ length: n }, (_, i) => h('i', { class: i === m.si ? 'on' : P?.hand[i] ? '' : 'gone' })));
+  const map = h('span', { class: 'map', 'aria-hidden': 'true' }, Array.from({ length: n }, (_, i) => {
+    const c = slotCell(i);
+    return h('i', { class: i === m.si ? 'on' : P?.hand[i] ? '' : 'gone', style: `grid-area:${c.row + 1} / ${c.col + 1}` });
+  }));
   const root = h('div', { class: 'reveal', role: 'dialog', 'aria-label': `${whose} card ${m.si + 1}: ${cardLabel(m.card)}` },
     h('div', { class: 'reveal-panel' },
-      h('p', { class: 'reveal-who' }, h('b', { text: `${whose} card ${m.si + 1}` }), h('span', { text: posName(m.si, n, cols) })),
+      h('p', { class: 'reveal-who' }, h('b', { text: `${whose} card ${m.si + 1}` }), h('span', { text: posName(m.si) })),
       big,
       h('p', { class: 'reveal-pos' }, map, h('span', { text: 'Only you can see this. Tap to close.' })),
       h('div', { class: 'reveal-bar' }, h('i'))));

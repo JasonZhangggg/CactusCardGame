@@ -225,9 +225,8 @@ details.rules b{color:var(--text);font-weight:600}
 .plate.click::after{content:"";position:absolute;inset:-9px -4px}
 .plate.click{cursor:pointer;border-color:var(--sage);color:var(--sage-deep)}
 .seat.turn .plate{border-color:var(--sage)}
-.hand{display:grid;grid-template-columns:repeat(2,auto);gap:6px;justify-content:center}
-.seat .hand[data-rows="3"] .card{--w:calc(var(--cw-opp) * var(--opp-k,1) * .82)}
-.seat .hand[data-rows="4"] .card,.seat .hand[data-rows="5"] .card,.seat .hand[data-rows="6"] .card{--w:calc(var(--cw-opp) * var(--opp-k,1) * .66)}
+/* Two rows always; each card is placed in its cell by the client (slotCell), so a hand grows sideways and never re-wraps. */
+.hand{display:grid;grid-template-rows:repeat(2,auto);grid-auto-columns:auto;gap:6px;justify-content:center}
 .seat .score{font-weight:600;font-size:16px;font-variant-numeric:tabular-nums}
 .seat .score.win{color:var(--sage-deep)}
 .opps[data-n="4"],.opps[data-n="5"],.opps[data-n="6"]{--cw-opp:38px;gap:8px 12px}
@@ -237,6 +236,8 @@ details.rules b{color:var(--text);font-weight:600}
 .zone{display:flex;flex-wrap:wrap;justify-content:center;align-items:flex-start;gap:10px clamp(18px,5vw,56px);margin-block:auto}
 .center{flex:none;display:grid;grid-template-columns:repeat(2,auto);gap:14px clamp(12px,3vw,22px);justify-items:center;margin-top:calc(var(--plate-h) + 10px)}
 .center .held{grid-column:1/-1}
+.zone.wrapped .center{margin-top:0}
+.play.fitting *{transform:none!important;translate:none!important;rotate:none!important;scale:none!important}
 .pile-col{display:flex;flex-direction:column;align-items:center;gap:9px}
 .stack{position:relative}
 .stack::before{content:"";position:absolute;inset:0;border-radius:calc(var(--cw-pile)*.1);background:#fff;border:1px solid var(--card-line)}
@@ -249,6 +250,12 @@ details.rules b{color:var(--text);font-weight:600}
 .pile-label{max-width:calc(var(--cw-pile) * 2 + 24px);overflow:hidden;text-overflow:ellipsis;font-size:11px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;transition:color .15s ease}
 .pile-label.go{color:var(--sage-deep)}
 .held .card{rotate:-3deg;translate:0 -4px}
+/* fixed label widths: a label changing (Tap to draw, Deck · 47) never resizes the piles and moves my hand */
+.center .pile-label{width:8.2em;text-align:center}
+.center .held .pile-label{width:10em}
+.held.idle{visibility:hidden}
+.held-space{display:none;width:var(--cw-pile);height:calc(var(--cw-pile)*1.4)}
+.held.idle .held-space{display:block}
 .held.yours .pile-label{color:var(--sage-deep)}
 
 .mine{display:flex;flex-direction:column;align-items:center;gap:10px;padding:0 10px 10px;border-radius:16px;border:1px solid transparent;transition:background-color .2s ease,border-color .2s ease}
@@ -272,12 +279,13 @@ details.rules b{color:var(--text);font-weight:600}
 .actions.mid{justify-content:center}
 /* round end: the results sit beside your revealed hand */
 .play.ended .zone{align-items:center;flex-wrap:wrap}
-/* opponents in their compact form: one short row per hand */
-.play.compact .seat{padding:4px 5px 5px;gap:4px}
-.play.compact .seat .hand{grid-template-columns:repeat(4,auto);gap:3px}
-.play.compact .seat .hand .card{--w:calc(var(--cw-opp) * var(--opp-k,1) * .8)}
+/* compact, when room is short: each opponent's name sits beside their (smaller) hand, and a held card joins the piles' row */
+.play.compact .seat{flex-direction:row;padding:4px 5px;gap:5px}
+.play.compact .seat .hand{gap:3px}
 .play.compact .opps{gap:4px 6px}
-.play.compact .seat .plate{font-size:11px;height:22px}
+.play.compact .seat .plate{font-size:11px;height:22px;max-width:80px}
+.play.compact .center{grid-template-columns:repeat(3,auto)}
+.play.compact .center .held{grid-column:auto}
 .play.compact .seat .plate .av{width:18px;height:18px;font-size:9px}
 .play.tight .prompt .hint{display:none}
 .play.tight .dock{padding-block:8px;gap:7px}
@@ -288,6 +296,7 @@ details.rules b{color:var(--text);font-weight:600}
 .play.tight .results{padding:8px 10px;gap:5px}
 .play.tight .results h2{font-size:16px}
 .play.tight .seat .score{font-size:13px}
+.play.tight .seat .score .u,.play.tight .seat .plate .av{display:none}
 .ask-timer{position:absolute;left:0;right:0;bottom:0;height:3px}
 .ask-timer i{position:absolute;inset:0;background:var(--sage-deep);transform-origin:left;animation:drain 6s linear forwards}
 @keyframes drain{to{transform:scaleX(0)}}
@@ -375,7 +384,7 @@ details.rules b{color:var(--text);font-weight:600}
 .reveal-who b{font-weight:600;font-size:19px;letter-spacing:-.01em;max-width:72vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .reveal-who span{font-size:13px;color:var(--dim)}
 .reveal-pos{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--dim)}
-.map{display:grid;grid-template-columns:repeat(2,8px);gap:3px}
+.map{display:grid;grid-template-rows:repeat(2,11px);grid-auto-columns:8px;gap:3px}
 .map i{width:8px;height:11px;border-radius:2px;background:var(--surface-2)}
 .map i.on{background:var(--sage-deep)}
 .map i.gone{background:none;box-shadow:inset 0 0 0 1px var(--line-2)}
@@ -423,7 +432,7 @@ body.offline .play .card{filter:grayscale(.5)}
   .opps{gap:6px 6px}
   .seat{padding:6px 7px 8px;gap:5px}
   .hand{gap:4px}
-  .mine{padding:0;gap:7px}
+  .mine{padding:0 6px;gap:7px}
   .mine .hand{gap:8px}
   .pile-col{gap:5px}
   .pile-label{font-size:10px;letter-spacing:.08em}
@@ -465,7 +474,7 @@ body.offline .play .card{filter:grayscale(.5)}
   .results h2{font-size:17px}
   .rrow{padding:4px 9px}
   .rrow .pts{font-size:17px}
-  .mine{grid-area:mine;padding:0;gap:6px}
+  .mine{grid-area:mine;padding:0 6px;gap:6px}
   .mine .hand{gap:8px}
   .pile-col{gap:4px}
   .pile-label{font-size:10px;letter-spacing:.08em}
