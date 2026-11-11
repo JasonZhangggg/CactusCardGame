@@ -659,7 +659,7 @@ scenario('the host leaves mid-round: the next player takes over skipping, dealin
   await tap(b, '#skipTurnBtn');
   await until(c, () => S.turn === 1 && S.phase === 'draw', null, 3000, "the skip passes the turn on to P1");
   await cactus(b);
-  await drawSwap(c, 1);
+  await drawSwap(c, 3);
   await until(b, () => S.turn === 0, null, 3000, "the away host's last turn");
   await tap(b, '#skipTurnBtn');
   for (const p of [b, c]) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
@@ -672,6 +672,7 @@ scenario('the host leaves mid-round: the next player takes over skipping, dealin
   await until(b, () => S.peekCount === 0, null, 3000, 'the acting host picks the peek count');
   await tap(b, '#startBtn');
   for (const p of [b, c]) await until(p, () => S.status === 'peek' && S.round === 2, null, 4000, 'round 2 dealt');
+  await rig(b, { hands: H4, discard: ['KS'], next: ['5H'] });
   for (const p of [b, c]) await tap(p, '#readyBtn:not([disabled])');
   await until(b, () => /Start without P0/.test(document.querySelector('#skipTurnBtn')?.textContent || ''), null, 3000, 'the acting host can start without P0');
   await tap(b, '#skipTurnBtn');
