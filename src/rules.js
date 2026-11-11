@@ -113,6 +113,14 @@ function parse(s, i, m) {
   return {};
 }
 
+// The one place that decides who holds host powers. hostId is never rewritten when someone drops
+// (connections flap); the powers fall to the first online seated player and return when the host does.
+export function actingHost(s, online) {
+  const seatedOnline = (id) => online.has(id) && s.players.some((p) => p.id === id);
+  if (seatedOnline(s.hostId)) return s.hostId;
+  return s.players.find((p) => online.has(p.id))?.id ?? s.hostId;
+}
+
 // Applies one move. Returns an error string, or {reveal} for a private peek, or nothing.
 function act(s, pid, m, online = new Set()) {
   const i = s.players.findIndex((p) => p.id === pid);
@@ -120,7 +128,7 @@ function act(s, pid, m, online = new Set()) {
   if (!p) return "You're not seated at this table.";
   // The last round's winner picks the peek count and deals. The host stands in only if the winner is gone.
   const chooserHere = s.players.some((x) => x.id === s.chooserId) && online.has(s.chooserId);
-  const isHost = s.hostId === pid, canDeal = s.chooserId === pid || (isHost && !chooserHere);
+  const isHost = actingHost(s, online) === pid, canDeal = s.chooserId === pid || (isHost && !chooserHere);
   const myTurn = s.status === "play" && s.turn === i;
   const ap = activePower(s), myPower = ap && ap.who === i ? ap.power : null;
   s.queue = s.queue || [];
@@ -136,7 +144,7 @@ function act(s, pid, m, online = new Set()) {
       if (!(s.status === "lobby" || s.status === "roundEnd")) return "You can only leave between rounds.";
       if (s.last) s.last.scores.splice(i, 1), (s.last.winners = s.last.winners.filter((w) => w !== i).map((w) => (w > i ? w - 1 : w)));
       s.players.splice(i, 1); log(s, `${p.name} left.`);
-      if (s.players.length && isHost) s.hostId = s.players[0].id;
+      if (s.players.length && s.hostId === pid) s.hostId = s.players[0].id;
       if (s.players.length && s.chooserId === pid) s.chooserId = s.hostId;
       return;
     case "setPeek":
@@ -251,6 +259,8 @@ function act(s, pid, m, online = new Set()) {
   return "Unknown move.";
 }
 
+const hostIdx = (s, online) => { const h = actingHost(s, online); return s.players.findIndex((p) => p.id === h); };
+
 // Who the table is waiting on, as seat indexes in seat order. Pure: depends only on state and who is online.
 export function waitingOn(s, online) {
   const n = s.players.length;
@@ -259,7 +269,7 @@ export function waitingOn(s, online) {
   if (s.status === "lobby" || s.status === "roundEnd") {
     if (n < 2) return [];
     const chooser = s.players.findIndex((p) => p.id === s.chooserId && online.has(p.id));
-    return [chooser >= 0 ? chooser : s.players.findIndex((p) => p.id === s.hostId)];
+    return [chooser >= 0 ? chooser : hostIdx(s, online)];
   }
   return [];
 }
@@ -278,7 +288,7 @@ function view(s, pid, online) {
   const holderSees = s.drawn && (s.players[s.turn]?.id === pid || s.drawnFrom === "discard");
   return {
     code: s.code, you: me, status: s.status, round: s.round, peekCount: s.peekCount,
-    hostIdx: s.players.findIndex((p) => p.id === s.hostId), chooserIdx: s.players.findIndex((p) => p.id === s.chooserId),
+    hostIdx: hostIdx(s, online), chooserIdx: s.players.findIndex((p) => p.id === s.chooserId),
     turn: s.turn, phase: s.phase, power: s.power, powers: powerLine(s).map(({ who, power, own }) => ({ who, power, own: !!own })), cactusBy: s.cactusBy, drawnFrom: s.drawnFrom,
     drawn: s.drawn ? (holderSees ? s.drawn : "X") : null,
     deckCount: s.deck.length, discardTop: s.discard[s.discard.length - 1] || null,

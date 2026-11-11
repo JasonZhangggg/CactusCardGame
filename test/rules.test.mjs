@@ -205,6 +205,84 @@ test("host can skip an away player's turn, their power and their peek; nobody el
   assert.equal(s.status, "play"); assert.ok(s.players.every((p) => p.ready));
 });
 
+test("host offline on their own turn: the first online player skips it, nobody else can", () => {
+  const on = new Set(["p1", "p2"]);
+  const s = table(3, { turn: 0, phase: "decide", drawn: "8H", drawnFrom: "deck" });
+  assert.equal(view(s, "p2", on).hostIdx, 1);
+  bad(s, "p2", { type: "skipTurn" }, on);
+  bad(s, "p0", { type: "skipTurn" }, on); // the stored host is away and holds nothing
+  ok(s, "p1", { type: "skipTurn" }, on);
+  assert.equal(s.turn, 1); assert.equal(s.discard.at(-1), "8H");
+  assert.equal(s.hostId, "p0", "hostId is never rewritten by a drop");
+  bad(s, "p1", { type: "skipTurn" }, on); // the acting host never skips themselves
+});
+
+test("host offline while another away player is to act: the acting host skips", () => {
+  const on = new Set(["p2"]);
+  const s = table(3, { turn: 1 });
+  assert.equal(view(s, "p2", on).hostIdx, 2);
+  bad(s, "p0", { type: "skipTurn" }, on);
+  ok(s, "p2", { type: "skipTurn" }, on);
+  assert.equal(s.turn, 2);
+  bad(s, "p2", { type: "skipTurn" }, on);
+});
+
+test("host offline with a queued power held by an away player: the acting host skips it", () => {
+  const on = new Set(["p2"]);
+  const s = table(3, { turn: 2, queue: [{ who: 1, power: "Q" }] });
+  bad(s, "p0", { type: "skipTurn" }, on);
+  ok(s, "p2", { type: "skipTurn" }, on);
+  assert.deepEqual(s.queue, []); assert.equal(s.turn, 2);
+  const own = table(3, { turn: 1, phase: "power", power: "J" }); // the away turn player's own power
+  ok(own, "p2", { type: "skipTurn" }, on);
+  assert.equal(own.turn, 2); assert.equal(own.phase, "draw");
+});
+
+test("peek with the host away and not ready: the acting host starts without them", () => {
+  const s = seat(3); setRandom(mulberry32(5)); deal(s);
+  const on = new Set(["p1", "p2"]);
+  assert.equal(view(s, "p1", on).hostIdx, 1);
+  bad(s, "p2", { type: "skipTurn" }, on); // not the acting host
+  ok(s, "p2", { type: "ready" }, on);
+  ok(s, "p1", { type: "ready" }, on);
+  ok(s, "p1", { type: "skipTurn" }, on);
+  assert.equal(s.status, "play"); assert.ok(s.players.every((p) => p.ready));
+  const t = seat(3); deal(t); t.players[2].ready = true;
+  ok(t, "p1", { type: "skipTurn" }, on);
+  assert.equal(t.status, "peek", "p1 is here and not ready, so the round still waits for them");
+  assert.deepEqual(t.players.map((p) => p.ready), [true, false, true]);
+});
+
+test("round end with the winner and host away: the acting host deals; a returning winner takes over at once", () => {
+  const s = seat(3); s.status = "roundEnd"; s.chooserId = "p2"; s.round = 1;
+  const on = new Set(["p1"]);
+  assert.equal(view(s, "p1", on).hostIdx, 1);
+  assert.deepEqual(waitingOn(s, on), [1]);
+  bad(s, "p0", { type: "start" }, on);
+  ok(s, "p1", { type: "setPeek", n: 1 }, on);
+  const withWinner = new Set(["p1", "p2"]);
+  bad(s, "p1", { type: "start" }, withWinner);
+  assert.deepEqual(waitingOn(s, withWinner), [2]);
+  setRandom(mulberry32(1));
+  ok(s, "p1", { type: "start" }, on);
+  assert.equal(s.status, "peek");
+  const l = seat(2); // lobby, host away
+  assert.deepEqual(waitingOn(l, new Set(["p1"])), [1]);
+  ok(l, "p1", { type: "start" }, new Set(["p1"]));
+});
+
+test("host back online: powers return to them at once", () => {
+  const away = new Set(["p1", "p2"]), all = new Set(["p0", "p1", "p2"]);
+  const t = table(3, { turn: 2 });
+  assert.equal(view(t, "p0", away).hostIdx, 1);
+  assert.equal(view(t, "p0", all).hostIdx, 0);
+  assert.equal(view(t, "p0", new Set()).hostIdx, 0, "nobody online: the stored host");
+  const two = new Set(["p0", "p1"]); // p2 away, p0 is back
+  bad(t, "p1", { type: "skipTurn" }, two);
+  ok(t, "p0", { type: "skipTurn" }, two);
+  assert.equal(t.turn, 0);
+});
+
 test("view hides other hands, the deck and the held card; reveals everything at round end", () => {
   const s = table(2, { phase: "decide", drawn: "8H", drawnFrom: "deck" });
   const v1 = view(s, "p1", allOnline(s));
@@ -314,7 +392,7 @@ const KEYISH = JUNK;
 const TYPES = ["draw", "take", "cactus", "swap", "discard", "skip", "jack", "queen", "ace", "match", "skipTurn", "peek", "ready", "setPeek", "start", "leave", "", 5, null, {}, "__proto__", "constructor"];
 const pick = (r, a) => a[Math.floor(r() * a.length)];
 
-function sensible(g, r, pCactus = 0.03) {
+function sensible(g, r, pCactus = 0.03, matchers = g.s.players) {
   const s = g.s;
   if (s.status === "peek") {
     const p = s.players.find((x) => !x.ready);
@@ -345,7 +423,7 @@ function sensible(g, r, pCactus = 0.03) {
   }
   const h = s.players[s.turn].hand;
   const full = h.map((c, k) => (c ? k : -1)).filter((k) => k >= 0), empty = h.map((c, k) => (c ? -1 : k)).filter((k) => k >= 0);
-  const matcher = pick(r, s.players.filter((_, i) => i !== s.turn)), mk = matcher.hand.findIndex(Boolean);
+  const others = s.players.filter((p, i) => i !== s.turn && matchers.includes(p)), matcher = others.length ? pick(r, others) : null, mk = matcher ? matcher.hand.findIndex(Boolean) : -1;
   if (r() < 0.15 && mk >= 0 && s.discard.length) { // someone else tries a match while the turn player holds a card
     return [matcher.id, { type: "match", si: mk }];
   }
@@ -489,22 +567,46 @@ function roundEndChecks(g, before) {
 }
 
 // Tries a broad set of moves on clones; used only to prove the table is never stuck.
-function anyAccepted(g) {
-  const s = g.s, cand = [];
+function anyAccepted(g, onlyOnline = false) {
+  const s = g.s, cand = [], who = s.players.filter((p) => !onlyOnline || g.online.has(p.id));
   const sm = sensible(g, mulberry32(1), 0);
-  if (sm) cand.push(sm);
   const before = norm(s);
   const progressed = (pid, m) => { const t = structuredClone(s), r = act(t, pid, m, g.online); return typeof r !== "string" && norm(t) !== before; };
-  if (sm && progressed(...sm)) return true;
-  s.players.forEach((p, i) => {
-    for (const m of [{ type: "draw" }, { type: "take" }, { type: "cactus" }, { type: "skip" }, { type: "skipTurn" }]) cand.push([p.id, m]);
-    for (let k = 0; k < p.hand.length; k++) { cand.push([p.id, { type: "swap", si: k }], [p.id, { type: "match", si: k }]); s.players.forEach((_, j) => cand.push([p.id, { type: "queen", pi: j, si: k }])); }
+  if (sm && who.some((p) => p.id === sm[0]) && progressed(...sm)) return true;
+  who.forEach((p) => {
+    for (const m of [{ type: "draw" }, { type: "take" }, { type: "cactus" }, { type: "skip" }, { type: "skipTurn" }, { type: "start" }, { type: "ready" }]) cand.push([p.id, m]);
+    for (let k = 0; k < p.hand.length; k++) { cand.push([p.id, { type: "swap", si: k }], [p.id, { type: "match", si: k }], [p.id, { type: "peek", si: k }]); s.players.forEach((_, j) => cand.push([p.id, { type: "queen", pi: j, si: k }])); }
     s.players.forEach((_, j) => cand.push([p.id, { type: "ace", pi: j }]));
   });
   if (cand.some(([pid, m]) => progressed(pid, m))) return true;
   const cells = s.players.flatMap((p, i) => p.hand.map((c, k) => (c ? [i, k] : null)).filter(Boolean));
-  for (const a of cells) for (const b of cells) for (const p of s.players) if (progressed(p.id, { type: "jack", a, b })) return true;
+  for (const a of cells) for (const b of cells) for (const p of who) if (progressed(p.id, { type: "jack", a, b })) return true;
   return false;
+}
+
+// What the table can do with only the people present: an online player's sensible move, the acting host
+// skipping an away player, or the dealer (winner if online, else acting host) starting the next round.
+// The host is restated here from the rule (stored host if online, else first online seat), not read from the engine.
+function onlinePolicy(g, r) {
+  const s = g.s, on = (id) => g.online.has(id);
+  const host = on(s.hostId) ? s.hostId : s.players.find((p) => on(p.id)).id;
+  if (s.status === "lobby" || s.status === "roundEnd") return [on(s.chooserId) ? s.chooserId : host, { type: "start" }];
+  if (s.status === "peek") {
+    const p = s.players.find((x) => !x.ready && on(x.id));
+    if (!p) return [host, { type: "skipTurn" }];
+    const si = [0, 1, 2, 3].find((k) => !p.peeked.includes(k));
+    return p.peeked.length < s.peekCount && si !== undefined ? [p.id, { type: "peek", si }] : [p.id, { type: "ready" }];
+  }
+  const sm = sensible(g, r, 0.04, s.players.filter((p) => on(p.id)));
+  return on(sm[0]) ? sm : [host, { type: "skipTurn" }];
+}
+
+// A random online set with at least one seated player in it.
+function reroll(g, rng) {
+  const ids = g.s.players.map((p) => p.id);
+  if (!ids.length) return;
+  g.online = g.allOnline ? allOnline(g.s) : new Set(ids.filter(() => rng() < 0.5));
+  if (!ids.some((id) => g.online.has(id))) g.online.add(pick(rng, ids));
 }
 
 // Everyone leaves (the host last or first, at random), then strangers sit down and must be able to deal.
@@ -528,8 +630,9 @@ function runGame(seed) {
   setRandom(rng);
   const n = 2 + Math.floor(rng() * 9);
   const s = seat(n);
-  const g = { s, base: null, allOnline: rng() < 0.7 };
-  g.online = g.allOnline ? allOnline(s) : new Set(s.players.filter(() => rng() < 0.6).map((p) => p.id));
+  const g = { s, base: null, allOnline: rng() < 0.3 };
+  reroll(g, rng);
+  const live = () => assert.ok(anyAccepted(g, true), `stuck: no online player has an accepted move (${s.status}, online ${[...g.online]}, host ${s.hostId})`);
   const rounds = 1 + (rng() < 0.4 ? 1 : 0);
   for (let round = 0; round < rounds; round++) {
     if (round > 0) {
@@ -538,28 +641,28 @@ function runGame(seed) {
       if (s.players.length < 2) break;
     }
     applyMove(g, "ghost", { type: "start" });
-    const online = g.online;
-    g.online = allOnline(s); // the dealer must be online for this to be a plain deal
-    assert.equal(applyMove(g, round === 0 ? s.hostId : s.chooserId, { type: "start" }), undefined);
-    g.online = online;
+    reroll(g, rng);
+    live(); // lobby / roundEnd with 2+ players: someone present can deal
+    const [dealer, dm] = onlinePolicy(g, rng);
+    assert.equal(applyMove(g, dealer, dm), undefined);
     assert.equal(s.status, "peek", "a deal happened");
     const fuzzSteps = 40 + Math.floor(rng() * 260);
     for (let i = 0; i < fuzzSteps && s.status !== "roundEnd"; i++) {
-      if (s.status === "play" && g.allOnline && i % 4 === 0) assert.ok(anyAccepted(g), "stuck: no player has an accepted move");
+      if (i % 4 === 0) { if (rng() < 0.3) reroll(g, rng); live(); }
       const [pid, m] = randomMove(g, rng);
       applyMove(g, pid, m);
+      if (!s.players.some((p) => g.online.has(p.id))) reroll(g, rng);
     }
-    // Sensible play must always reach roundEnd, and every sensible move must be accepted.
-    g.online = allOnline(s);
+    // Only the people present, plus acting-host skips, must reach the next round, and every such move is accepted.
     for (let i = 0; s.status !== "roundEnd"; i++) {
-      assert.ok(i < 4000, `no round end after ${i} sensible steps`);
-      const sm = sensible(g, rng, 0.04);
-      assert.ok(sm, `no sensible move in status ${s.status}`);
+      assert.ok(i < 4000, `no round end after ${i} policy steps`);
+      if (i % 5 === 0) reroll(g, rng);
+      const sm = onlinePolicy(g, rng);
       const res = applyMove(g, sm[0], sm[1]);
-      assert.ok(typeof res !== "string", `sensible move ${JSON.stringify(sm[1])} rejected: ${res}`);
-      if (s.status === "play" && i % 3 === 0) assert.ok(anyAccepted(g), "stuck: no accepted move");
+      assert.ok(typeof res !== "string", `policy move ${JSON.stringify(sm[1])} by ${sm[0]} rejected: ${res} (online ${[...g.online]}, host ${s.hostId})`);
+      if (i % 3 === 0) live();
     }
-    g.allOnline = true;
+    live(); // roundEnd
   }
   if (s.status === "roundEnd" && rng() < 0.5) emptyAndRefill(g, rng);
   stats.games++;
