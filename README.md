@@ -38,6 +38,12 @@ node test/e2e.cjs
 
 Run a subset with `--only=jack,queen`. Never set `TEST_HOOKS` in production.
 
+The browser client is one classic script, so a second `function` with the same name silently replaces the first. This check fails on any duplicate top-level declaration (it parses the client as a module, where that is a syntax error):
+
+```bash
+npm run lint:client
+```
+
 The sound engine (`public/sound.js.txt`, soundboard at `/sounds`) renders every sound offline in Chromium and checks level, length, clicks and clipping, plus unlock, mute persistence and voice cleanup. It runs against any dev server: `npx wrangler dev --port 8800` then `npm run test:sound` (or `node test/sound.test.cjs <url>`).
 
 ## Deploy

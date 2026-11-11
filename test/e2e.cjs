@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // End-to-end suite for Cactus. Plays real games in real (headless Chromium) browsers.
 //
-//   cd /home/user/cactus-cf && npx wrangler dev --port 8790 --var TEST_HOOKS:1 &
+//   npx wrangler dev --port 8790 --var TEST_HOOKS:1 &    (from the repository root)
 //   node test/e2e.cjs [baseUrl]            (default http://localhost:8790/)
 //   node test/e2e.cjs [baseUrl] --only=queen,ace   (run scenarios whose name contains a filter)
 //
@@ -24,6 +24,8 @@ function eq(actual, expected, msg) {
   if (a !== e) throw new Fail(`${msg}: expected ${e}, got ${a}`);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// SHOTS=<dir> saves screenshots of the layout scenarios there, for a human to look at.
+const shot = (p, name) => (process.env.SHOTS ? p.page.screenshot({ path: `${process.env.SHOTS}/${name}.png` }) : null);
 
 /* ---------- per-scenario harness ---------- */
 let browser;
@@ -99,12 +101,14 @@ async function sit(p, name) {
   await until(p, () => S && S.you >= 0, null, 6000, 'seated');
 }
 async function joinByLink(p, code, name) { await p.page.goto(BASE + '#' + code); await sit(p, name); }
+// Joining by code with a name seats you directly: no second form asking for the same name.
 async function joinByCode(p, code, name) {
   await p.page.goto(BASE);
   await p.page.fill('#nameIn', name);
   await p.page.fill('#codeIn', code.toLowerCase());
   await tap(p, '#joinBtn');
-  await sit(p, name);
+  await until(p, () => S && S.you >= 0, null, 6000, 'seated straight from the join form');
+  eq(await p.page.evaluate(() => !!document.querySelector('#sitName') && !document.querySelector('#sitName').closest('[hidden]')), false, `[${p.label}] no second name form after joining by code`);
 }
 
 // Seats n players (player 0 hosts), sets the peek count and deals. Returns players in seat order.
@@ -197,7 +201,7 @@ async function closeAndExpectAway(t, host, gone, idx) {
 
 /* ---------- scenarios ---------- */
 const scenarios = [];
-const scenario = (name, fn) => scenarios.push({ name, fn });
+const scenario = (name, fn, timeout = 90000) => scenarios.push({ name, fn, timeout });
 
 scenario('create table, join via link and via code (iPhone)', async (t) => {
   const host = await t.player('host');
@@ -216,6 +220,12 @@ scenario('create table, join via link and via code (iPhone)', async (t) => {
   eq((await st(b)).you, 2, 'code joiner seat');
   eq(await count(a, '#startBtn'), 0, 'non-host must not see Deal button in lobby');
   eq(await count(a, '[data-peek]:not([disabled])'), 0, 'non-host peek buttons must be disabled');
+  for (const p of [a, b]) {
+    eq(await p.page.locator('.peekrow [data-peek]').filter({ visible: true }).count(), 0, `[${p.label}] a guest sees no greyed-out peek buttons`);
+    eq((await p.page.locator('.peek-val').textContent()).trim(), '2', `[${p.label}] a guest reads the chosen peek count`);
+  }
+  await tap(host, '[data-peek="3"]');
+  await until(b, () => document.querySelector('.peek-val').textContent === '3', null, 3000, 'the guest sees the new count');
 });
 
 scenario('unknown code shows an error', async (t) => {
@@ -501,7 +511,7 @@ scenario('only the winner sets peek count and deals; host stands in if winner of
   s = await st(a);
   eq([s.status, s.peekCount], ['roundEnd', 0], 'host could not change peek or deal');
   await tap(b, '[data-peek="3"]');
-  await until(a, () => S.peekCount === 3 && document.querySelector('[data-peek="3"]').getAttribute('aria-pressed') === 'true', null, 3000, 'others see the choice');
+  await until(a, () => S.peekCount === 3 && document.querySelector('.results .peek-val:not([hidden])')?.textContent === '3', null, 3000, 'others see the choice');
   await tap(b, '#startBtn');
   await until(a, () => S.status === 'peek' && S.round === 2 && S.peekCount === 3, null, 3000, 'winner dealt round 2');
   for (const p of [a, b]) for (const si of [0, 1, 2]) {
@@ -584,24 +594,33 @@ scenario('9 players: two decks, no horizontal overflow at 390px', async (t) => {
   await until(ps[0], () => S.turn === 2, null, 3000, 'turn advances');
 });
 
-scenario('How to play stays open while others act (iPhone)', async (t) => {
+scenario('phone: scores, table talk and How to play live in a sheet; it stays open while others act and marks news', async (t) => {
   const [a, b] = await setup(t, 2, { mobile: [0] });
-  await rig(a, { hands: H4, discard: ['KS'], next: ['5H', '6H'] });
+  await rig(a, { hands: H4, discard: ['KS'], next: ['5H', '6H', '7H'] });
   await readyAll([a, b]);
-  await a.page.locator('.side details.rules summary').scrollIntoViewIfNeeded();
+  eq(await a.page.evaluate(() => getComputedStyle(document.querySelector('.side')).visibility), 'hidden', 'the side panels are tucked away during play');
+  await tap(a, '#sideBtn');
+  await until(a, () => document.body.classList.contains('sheet') && document.querySelector('.side').getBoundingClientRect().top >= 0 && getComputedStyle(document.querySelector('.side')).transform === 'none', null, 2000, 'the sheet opens over the table');
   await tap(a, '.side details.rules summary');
   await until(a, () => document.querySelector('.side details.rules').open, null, 2000, 'rules open');
   await drawSwap(b, 0);
   await until(a, () => S.turn === 0, null, 3000, 'P1 acted');
   await sleep(300);
-  eq(await a.page.evaluate(() => document.querySelector('.side details.rules').open), true, 'rules still open after re-render');
-  await tap(b, '#matchBtn'); await tap(b, '#matchBtn'); // more re-renders on P1 only
-  await drawSwap(a, 1);
-  await sleep(300);
+  eq(await a.page.evaluate(() => [document.querySelector('.side details.rules').open, document.body.classList.contains('sheet')]), [true, true], 'rules and sheet still open after a re-render');
+  eq(await a.page.evaluate(() => [document.documentElement.scrollHeight <= innerHeight, document.documentElement.scrollWidth <= innerWidth]), [true, true], 'the page itself never scrolls');
+  await tap(a, '#sheetClose');
+  await until(a, () => !document.body.classList.contains('sheet'), null, 2000, 'closed');
+  await sleep(400);
+  await drawSwap(a, 1); // the table is fully usable again
+  await until(a, () => document.querySelector('#sideBtn').classList.contains('unread'), null, 2000, 'new log lines put a dot on the Scores button');
+  await tap(a, '#sideBtn');
+  await until(a, () => !document.querySelector('#sideBtn').classList.contains('unread'), null, 2000, 'opening clears the dot');
   eq(await a.page.evaluate(() => document.querySelector('.side details.rules').open), true, 'rules still open after my own move');
   await tap(a, '.side details.rules summary');
   await rig(a, { discard: ['QS'] });
   eq(await a.page.evaluate(() => document.querySelector('.side details.rules').open), false, 'closing sticks too');
+  await a.page.keyboard.press('Escape');
+  await until(a, () => !document.body.classList.contains('sheet'), null, 2000, 'Escape closes the sheet');
 });
 
 scenario('deck exhaustion reshuffles the discard pile as soon as the deck empties', async (t) => {
@@ -635,6 +654,53 @@ scenario('host skips a disconnected player turn', async (t) => {
   await tap(a, '#skipTurnBtn');
   await until(a, () => S.turn === 0 && S.phase === 'draw', null, 3000, 'turn skipped');
   eq((await st(a)).discardTop, '5H', 'held card goes to the discard');
+});
+
+scenario('the host leaves mid-round: the next player takes over skipping, dealing and starting', async (t) => {
+  const ps = await setup(t, 3);
+  const [a, b, c] = ps;
+  // P0 (host) has the lowest hand, so they win the round while away.
+  await rig(a, { hands: { 0: ['AS', 'AH', 'AD', 'AC'], 1: ['KS', 'QS', 'JS', '10S'], 2: ['KC', 'QC', 'JC', '10C'] }, discard: ['9H'], next: ['9D', '9C', '9S', '8D', '8C'] });
+  await readyAll(ps);
+  await drawSwap(b, 0);
+  await drawSwap(c, 0);
+  await until(a, () => S.turn === 0 && S.phase === 'draw', null, 3000, "the host's turn");
+  await tap(a, '#leaveBtn');
+  const ask = await a.page.textContent('.dock');
+  assert(/stay seated as Away/.test(ask) && /rejoin with the link/.test(ask) && /skip your turns/.test(ask), `the confirm says what leaving mid-round means: ${ask}`);
+  await tap(a, '#leaveConfirmBtn');
+  await a.page.waitForSelector('#nameIn', { timeout: 3000 });
+  eq(await a.page.inputValue('#codeIn'), ps.code, 'the entry page offers the table code to come back');
+  for (const p of [b, c]) await until(p, () => S.players[0].online === false, null, 2000, 'the host shows as Away at once');
+  await until(b, () => S.hostIdx === 1, null, 3000, 'P1 is the acting host');
+  await until(b, () => /^Skip P0$/.test(document.querySelector('#skipTurnBtn')?.textContent.trim() || ''), null, 3000, 'P1 is offered Skip P0');
+  eq(await count(c, '#skipTurnBtn'), 0, 'only the acting host can skip');
+  await tap(b, '#skipTurnBtn');
+  await until(c, () => S.turn === 1 && S.phase === 'draw', null, 3000, "the skip passes the turn on to P1");
+  await cactus(b);
+  await drawSwap(c, 3);
+  await until(b, () => S.turn === 0, null, 3000, "the away host's last turn");
+  await tap(b, '#skipTurnBtn');
+  for (const p of [b, c]) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
+  eq((await st(b)).chooserIdx, 0, 'the away host won');
+  const hint = await c.page.textContent('.prompt');
+  assert(/P0 is away, so P1/.test(hint) && !/P0 won, so they/.test(hint), `a bystander is told who deals instead: ${hint}`);
+  await seesNudge(c, 'Nudge P1', 'the bystander nudges the stand-in dealer');
+  assert(/away, so you can deal/.test(await b.page.textContent('.prompt')), 'the acting host is told to deal');
+  await tap(b, '[data-peek="0"]');
+  await until(b, () => S.peekCount === 0, null, 3000, 'the acting host picks the peek count');
+  await tap(b, '#startBtn');
+  for (const p of [b, c]) await until(p, () => S.status === 'peek' && S.round === 2, null, 4000, 'round 2 dealt');
+  await rig(b, { hands: H4, discard: ['KS'], next: ['5H'] });
+  for (const p of [b, c]) await tap(p, '#readyBtn:not([disabled])');
+  await until(b, () => /Start without P0/.test(document.querySelector('#skipTurnBtn')?.textContent || ''), null, 3000, 'the acting host can start without P0');
+  await tap(b, '#skipTurnBtn');
+  for (const p of [b, c]) await until(p, () => S.status === 'play', null, 3000, 'round 2 starts without the away host');
+  const s = await st(c);
+  const up = [a, b, c][s.turn];
+  eq(s.players[s.turn].online, true, 'an online player is up');
+  await drawSwap(up, 0);
+  await until(c, (n) => S.turn !== n, s.turn, 3000, 'play continues');
 });
 
 scenario('host can start without a player who left during the peek phase', async (t) => {
@@ -687,6 +753,13 @@ scenario('matching a Queen reveals a card to the matcher; matching an Ace makes 
   eq(await face(b, 'p:1:3'), 'X', 'P1 does not see the reveal');
   await until(a, () => !S.powers.length && S.turn === 1 && S.phase === 'draw', null, 3000, 'turn order unchanged after the Queen');
   await rig(a, { discard: ['AD'] });
+  assert(/Have an A\?/.test(await a.page.textContent('.prompt')), `"an" before A: ${await a.page.textContent('.prompt')}`);
+  await tap(a, '#matchBtn');
+  assert(/Only an A matches/.test(await a.page.textContent('.prompt')), `"an" before A in match mode: ${await a.page.textContent('.prompt')}`);
+  await tap(a, '#matchBtn');
+  await rig(a, { discard: ['AD', '8S'] });
+  assert(/Have an 8\?/.test(await a.page.textContent('.prompt')), `"an" before 8: ${await a.page.textContent('.prompt')}`);
+  await rig(a, { discard: ['8S', 'AD'] });
   await tap(a, '#matchBtn'); await tap(a, '[data-anchor="p:0:1"].click');
   await until(a, () => S.powers.some(p => !p.own) && S.powers.find(p => !p.own).power === 'A', null, 3000, 'pending Ace');
   await tap(a, '[data-anchor="p:1:0"].click');
@@ -706,6 +779,8 @@ scenario('stacked power cards: a Jack matched onto a Jack being used waits its t
   await tap(a, '[data-anchor="p:0:0"].click');
   await until(a, () => S.powers.length === 2 && S.powers[1].who === 0 && S.discardTop === 'JD', null, 3000, 'P0 matched a Jack onto it and is second in line');
   assert(/next in line/.test(await a.page.textContent('.prompt')), 'P0 is told their Jack is next');
+  await waitToast(a, /^Matched! Your Jack is next in line\.$/);
+  eq((await toasts(a)).filter((x) => /Now use/.test(x)), [], 'no toast telling P0 to use the Jack now');
   eq(await count(a, '[data-anchor^="p:"].card.click'), 0, 'P0 cannot use their Jack yet');
   await wsSend(a, { type: 'jack', a: [0, 1], b: [1, 2] });
   await waitToast(a, /no jack/i);
@@ -930,6 +1005,23 @@ scenario('Queen reveal: big card for the peeker only, dismissed by a tap', async
   await until(b, () => document.querySelector('[data-anchor="p:0:2"]').dataset.face === 'X', null, 1000, 'card face-down again');
 });
 
+scenario('a Queen peek makes nobody send a nudge; the peeked card wiggles for the others', async (t) => {
+  const ps = await setup(t, 3);
+  const [a, b, c] = ps;
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['QC', '2C', '3C', '4C'], 2: H4[2] }, discard: ['10H'], next: ['9H'] });
+  await readyAll(ps);
+  for (const p of ps) await p.page.evaluate(() => { const real = ws.send.bind(ws); window.__sent = []; ws.send = (m) => { window.__sent.push(JSON.parse(m).type); real(m); }; });
+  await drawSwap(b, 0);
+  await until(b, () => S.phase === 'power' && S.power === 'Q', null, 3000, 'queen power');
+  await tap(b, '[data-anchor="p:0:2"].click');
+  for (const p of [a, c]) await until(p, () => [...document.querySelector('[data-anchor="p:0:2"]').getAnimations()].some((x) => x.constructor === Animation), null, 2000, 'the peeked card wiggles');
+  await sleep(1200);
+  for (const p of ps) {
+    eq((await p.page.evaluate(() => window.__sent)).filter((x) => x === 'nudge'), [], `[${p.label}] sent no nudge`);
+    eq((await toasts(p)).filter((x) => /nudge/i.test(x)), [], `[${p.label}] no nudge toast or nudge error`);
+  }
+});
+
 scenario('a dropped connection shows Reconnecting and disables controls until it is back', async (t) => {
   const a = await t.player('P0', { gate: true });
   const code = await createTable(a, 'P0');
@@ -983,6 +1075,418 @@ for (const n of [2, 4]) scenario(`phone 390x844: the play area fits without scro
   await until(ph, () => S.turn !== 1, null, 3000, 'swapped by touch drag');
   await fits(ph, 'watching');
 });
+
+/* ---------- layout on real screen sizes ---------- */
+// Nothing scrolls sideways, the phone keeps its real width (a page wider than the screen makes it zoom out),
+// and every name-bearing element stays inside the screen.
+async function noSideways(p, what) {
+  await p.page.evaluate(() => scrollTo(0, 0));
+  // Measure the settled layout: a card in flight may briefly reach past the edge.
+  await p.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running'), null, { timeout: 3000, polling: 50 }).catch(() => {});
+  const m = await p.page.evaluate(() => {
+    const out = [...document.querySelectorAll('.plate, .turnbar, #nudgeBtn, .btn, .toast, .rrow, .brow, .spot, .pile-label, .reveal-who b')]
+      .filter((e) => e.offsetParent || e.getClientRects().length)
+      .map((e) => { const r = e.getBoundingClientRect(); return { k: e.className || e.id, l: Math.floor(r.left), r: Math.ceil(r.right) }; })
+      .filter((x) => x.l < 0 || x.r > innerWidth);
+    const nb = document.querySelector('#nudgeBtn'), ns = nb?.querySelector('span');
+    const label = ns ? ns.getBoundingClientRect().right <= nb.getBoundingClientRect().right - 8 : true;
+    return { w: innerWidth, sw: document.documentElement.scrollWidth, out, label };
+  });
+  eq(m.w, p.viewport, `[${p.label}] ${what}: the page keeps the screen width`);
+  assert(m.sw <= m.w, `[${p.label}] ${what}: the page scrolls sideways (${m.sw} > ${m.w})`);
+  eq(m.out, [], `[${p.label}] ${what}: elements outside the screen`);
+  assert(m.label, `[${p.label}] ${what}: the Nudge label overruns its button`);
+}
+// Every card of my hand is fully on screen and above the instruction panel.
+async function handVisible(p, what) {
+  await p.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running'), null, { timeout: 3000, polling: 50 }).catch(() => {});
+  const m = await p.page.evaluate(() => {
+    const dock = document.querySelector('.dock').getBoundingClientRect();
+    const cards = [...document.querySelectorAll('.mine .hand .card')].map((c) => c.getBoundingClientRect());
+    return { n: cards.length, bottom: Math.max(...cards.map((r) => r.bottom)), top: Math.min(...cards.map((r) => r.top)), dockTop: dock.top, h: innerHeight };
+  });
+  assert(m.n > 0, `[${p.label}] ${what}: no hand shown`);
+  assert(m.top >= 0 && m.bottom <= m.h, `[${p.label}] ${what}: my hand spans ${Math.round(m.top)}..${Math.round(m.bottom)}px, outside the ${m.h}px screen`);
+  assert(m.bottom <= m.dockTop, `[${p.label}] ${what}: the instruction panel (top ${Math.round(m.dockTop)}px) covers my hand (bottom ${Math.round(m.bottom)}px)`);
+  return m;
+}
+const W16 = 'W'.repeat(16);
+
+scenario('16-character names: the phone page never scrolls sideways in lobby, play and round end', async (t) => {
+  const a = await t.player('host');
+  const code = await createTable(a, W16);
+  const ph = await t.player('phone', { mobile: true, viewport: { width: 390, height: 844 } });
+  ph.viewport = 390;
+  await joinByLink(ph, code, W16);
+  const c = await t.player('third');
+  await joinByLink(c, code, W16);
+  await until(ph, () => S.players.length === 3, null, 4000, 'three seated');
+  await seesNudge(ph, `Nudge ${W16}`, 'lobby');
+  await noSideways(ph, 'lobby');
+  await shot(ph, '3-longnames-lobby-phone');
+  await tap(a, '[data-peek="0"]');
+  await until(a, () => S.peekCount === 0, null, 3000, 'peek 0');
+  await tap(a, '#startBtn');
+  for (const p of [a, ph, c]) await until(p, () => S.status === 'peek', null, 4000, 'dealt');
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['7C', '2C', '3C', '4C'], 2: ['KS', 'QS', '9S', '10S'] }, discard: ['9H', '7S'], next: ['5H', '6H', '2H'] });
+  await readyAll([a, ph, c]);
+  await noSideways(ph, 'my turn');
+  await drawSwap(ph, 3);
+  await until(ph, () => S.turn === 2, null, 3000, 'third player up');
+  await tap(c, '[data-anchor="deck"].click');
+  await until(ph, () => S.phase === 'decide', null, 3000, 'the third player holds a card');
+  await seesNudge(ph, `Nudge ${W16}`, 'play');
+  await noSideways(ph, 'watching a long-named player hold a card');
+  await shot(ph, '3-longnames-play-phone');
+  await tap(a, '#matchBtn');
+  await tap(a, '[data-anchor="p:0:3"].click');
+  await waitToast(ph, /^W{10}…/);
+  await noSideways(ph, 'a toast naming a long-named player');
+  await tap(c, '[data-anchor="p:2:3"].click');
+  await until(c, () => S.turn === 0, null, 3000, 'host up');
+  await cactus(a);
+  await drawSwap(ph, 2);
+  await drawSwap(c, 2);
+  for (const p of [a, ph, c]) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
+  await sleep(600);
+  await noSideways(ph, 'round end');
+  await handVisible(ph, 'round end, three players and a penalty card');
+  await shot(ph, '3-longnames-roundend-phone');
+});
+
+scenario('phone: a big hand stays fully visible above the instruction panel (7 cards at 390x664, 10 players at 390x844)', async (t) => {
+  const [a, b] = await setup(t, 2, { mobile: [0] });
+  await rig(a, { hands: { 0: ['2C', '3C', '4C', '5C', '6C', '7C', '8C'], 1: H4[1] }, discard: ['4S'], next: ['5H'] });
+  await readyAll([a, b]);
+  await tap(b, '[data-anchor="deck"].click');
+  await until(a, () => S.phase === 'decide', null, 3000, 'P1 holds a card');
+  await handVisible(a, '7 cards while P1 holds a card');
+  await fits(a, '7 cards while P1 holds a card');
+  await shot(a, '4-bighand-7cards-390x664');
+  await tap(b, '[data-anchor="p:1:0"].click');
+  await until(a, () => S.turn === 0, null, 3000, 'my turn');
+  await tap(a, '[data-anchor="deck"].click');
+  await until(a, () => S.phase === 'decide', null, 3000, 'holding');
+  await handVisible(a, '7 cards while I hold a card');
+  await fits(a, '7 cards while I hold a card');
+  // A huge hand still fits the screen: more columns, nothing scrolls.
+  await rig(b, { hands: { 0: Array.from({ length: 16 }, () => '2D') } });
+  await until(a, () => S.players[0].hand.length === 16, null, 3000, '16 cards');
+  await sleep(400);
+  await handVisible(a, '16 cards');
+  await fits(a, '16 cards');
+});
+
+scenario('phone 390x844 with 10 players: my whole hand is above the panel', async (t) => {
+  const ps = await setup(t, 10, { mobile: [1], viewport: { width: 390, height: 844 } });
+  const ph = ps[1];
+  await readyAll(ps);
+  await handVisible(ph, '10 players, my turn');
+  await fits(ph, '10 players, my turn');
+  await shot(ph, '4-layout-10p-390x844');
+  await rig(ps[0], { hands: { 1: ['2C', '3C', '4C', '5C', '6C'] } });
+  await until(ph, () => S.players[1].hand.length === 5, null, 3000, '5 cards');
+  await handVisible(ph, '10 players, 5 cards');
+  await fits(ph, '10 players, 5 cards');
+});
+
+for (const n of [2, 4]) scenario(`phone on its side 844x390: hand, piles and panel fit on screen (${n} players)`, async (t) => {
+  const ps = await setup(t, n, { peek: 2, mobile: [1], viewport: { width: 844, height: 390 } });
+  const ph = ps[1];
+  ph.viewport = 844;
+  await rig(ps[0], { hands: { 0: H4[0], 1: ['5H', '6H', '7H', '8H'], 2: H4[2], 3: H4[1] }, discard: ['KS'], next: ['5S', '9D'] });
+  await tap(ph, '[data-anchor="p:1:0"].click');
+  await tap(ph, '[data-anchor="p:1:1"].click');
+  await until(ph, () => S.players[1].hand[1] !== 'X', null, 3000, 'peeked');
+  await fits(ph, 'peek');
+  await handVisible(ph, 'peek');
+  for (const p of [ps[0], ...ps.slice(2)]) await wsSend(p, { type: 'ready' });
+  await tap(ph, '#readyBtn:not([disabled])');
+  await until(ph, () => S.status === 'play' && S.turn === 1, null, 4000, 'phone player first');
+  await tap(ph, '[data-anchor="deck"].click');
+  await until(ph, () => S.phase === 'decide', null, 3000, 'holding');
+  await fits(ph, 'holding a card');
+  await handVisible(ph, 'holding a card');
+  const vis = await ph.page.evaluate(() => ['[data-anchor="deck"]', '[data-anchor="discard"]', '[data-anchor="held"]', '.dock'].map((sel) => { const r = document.querySelector(sel).getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.right <= innerWidth; }));
+  eq(vis, [true, true, true, true], 'deck, discard, held card and panel are on screen');
+  await noSideways(ph, 'holding a card');
+  await shot(ph, `5-landscape-${n}p-844x390`);
+  await drag(ph, '[data-anchor="held"]', '[data-anchor="p:1:3"]');
+  await until(ph, () => S.turn !== 1, null, 3000, 'swapped by touch drag');
+  await fits(ph, 'watching');
+});
+
+scenario('round end: results come into view and my revealed hand stays on screen (1280x800 and 390x844)', async (t) => {
+  const a = await t.player('desk', { viewport: { width: 1280, height: 800 } });
+  const code = await createTable(a, 'P0');
+  const ph = await t.player('phone', { mobile: true, viewport: { width: 390, height: 844 } });
+  await joinByLink(ph, code, 'P1');
+  await until(a, () => S.players.length === 2, null, 4000, 'two seated');
+  await tap(a, '[data-peek="0"]');
+  await until(a, () => S.peekCount === 0, null, 3000, 'peek 0');
+  // Scrolled down in the lobby: the deal brings the table into view.
+  await ph.page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await tap(a, '#startBtn');
+  await until(ph, () => S.status === 'peek', null, 4000, 'dealt');
+  await until(ph, () => scrollY === 0, null, 2000, 'the deal scrolls the phone back to the table');
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['AS', '2S', '3S', '4S'] }, discard: ['KS'], next: ['9H', '9C'] });
+  await readyAll([a, ph]);
+  // Both scroll down to read the log while the round finishes.
+  for (const p of [a, ph]) await p.page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await cactus(ph);
+  for (const p of [a, ph]) await p.page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await tap(a, '[data-anchor="deck"].click');
+  await until(a, () => S.phase === 'decide', null, 3000, 'holding');
+  for (const p of [a, ph]) await p.page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await tap(a, '[data-anchor="p:0:0"].click');
+  for (const p of [a, ph]) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
+  await sleep(1900); // past the Cactus banner;
+  for (const p of [a, ph]) {
+    const m = await p.page.evaluate(() => {
+      const r = document.querySelector('.results').getBoundingClientRect();
+      const cards = [...document.querySelectorAll('.mine .hand .card')].map((c) => c.getBoundingClientRect());
+      return { y: scrollY, rTop: r.top, rBottom: r.bottom, handBottom: Math.max(...cards.map((c) => c.bottom)), handTop: Math.min(...cards.map((c) => c.top)), h: innerHeight };
+    });
+    eq(m.y, 0, `[${p.label}] round end scrolls back to the table`);
+    assert(m.rTop >= 0 && m.rBottom <= m.h, `[${p.label}] the results are on screen (${Math.round(m.rTop)}..${Math.round(m.rBottom)} of ${m.h})`);
+    assert(m.handTop >= 0 && m.handBottom <= m.h, `[${p.label}] my revealed hand is on screen (${Math.round(m.handTop)}..${Math.round(m.handBottom)} of ${m.h})`);
+    await shot(p, `6-roundend-${p.label}`);
+  }
+});
+
+scenario('toasts never cover the turn bar, the instruction or the cards (phone and desktop)', async (t) => {
+  const [a, b] = await setup(t, 2, { mobile: [1], viewport: { width: 390, height: 844 } });
+  await rig(a, { hands: H4, discard: ['KS'] });
+  await readyAll([a, b]);
+  await tap(a, '#nudgeBtn');
+  await waitToast(b, /nudged you/);
+  await tap(b, '#nudgeBtn').catch(() => {});
+  await rig(a, { hands: { 0: ['5D', '2C', '3C', '4C'] }, discard: ['KS', '7S'] });
+  await tap(a, '#matchBtn'); await tap(a, '[data-anchor="p:0:0"].click');
+  for (const p of [a, b]) {
+    await waitToast(p, /match|nudge/i);
+    const m = await p.page.evaluate(() => {
+      const hit = (r, s) => r.bottom > s.top && r.top < s.bottom && r.right > s.left && r.left < s.right;
+      const tb = [...document.querySelectorAll('#toasts .toast')].map((x) => x.getBoundingClientRect());
+      const zones = ['.turnbar', '.dock', '.card[data-anchor]'].flatMap((sel) => [...document.querySelectorAll(sel)].map((e) => [sel, e.getBoundingClientRect()]));
+      return { n: tb.length, over: zones.filter(([, r]) => tb.some((x) => hit(x, r))).map(([sel]) => sel) };
+    });
+    assert(m.n > 0, `[${p.label}] a toast is showing`);
+    eq(m.over, [], `[${p.label}] toasts overlap`);
+  }
+  await shot(b, '11-toast-phone');
+});
+
+scenario("phone: after Cactus the turn bar stays one line ('Your last turn')", async (t) => {
+  const [a, b] = await setup(t, 2, { mobile: [0], viewport: { width: 390, height: 844 } });
+  await rig(a, { hands: H4, discard: ['KS'] });
+  await readyAll([a, b]);
+  const before = await a.page.evaluate(() => document.querySelector('.turnbar').offsetHeight);
+  await cactus(b);
+  await until(a, () => S.turn === 0, null, 3000, 'my last turn');
+  await sleep(1900); // the banner fades
+  const m = await a.page.evaluate(() => ({ bar: document.querySelector('.turnbar').offsetHeight, who: document.querySelector('.turnbar .who').getBoundingClientRect().height, text: document.querySelector('.turnbar').textContent }));
+  assert(/Your last turn/.test(m.text) && /Cactus/.test(m.text), `turn bar text: ${m.text}`);
+  eq(m.bar, before, 'the turn bar keeps its height');
+  assert(m.who <= 26, `the turn bar's text is one line (${m.who}px tall)`);
+  await shot(a, '12-cactus-turnbar-phone');
+});
+
+scenario('phone: while reconnecting the header keeps Leave on screen; lobby tap targets are 44px', async (t) => {
+  const a = await t.player('P0', { gate: true, mobile: true });
+  a.viewport = 390;
+  const code = await createTable(a, 'P0');
+  const sizes = await a.page.evaluate(() => [...document.querySelectorAll('button')].filter((e) => e.getClientRects().length).map((e) => [e.id || e.dataset.peek || e.textContent.trim(), e.offsetHeight]).filter(([, h]) => h < 44));
+  eq(sizes, [], 'buttons shorter than 44px on a phone');
+  await shot(a, '14-lobby-host-phone');
+  const b = await t.player('P1', { mobile: true });
+  b.viewport = 390;
+  await joinByLink(b, code, 'P1');
+  await until(b, () => S.players.length === 2, null, 4000, 'two seated');
+  await shot(b, '14-lobby-guest-phone');
+  await tap(a, '#startBtn');
+  await until(a, () => S.status === 'peek', null, 4000, 'dealt');
+  a.gate.blocked = true;
+  for (const s of a.gate.socks) { await s.ws.close().catch(() => {}); await s.server.close().catch(() => {}); }
+  await until(a, () => /Reconnecting/.test(document.querySelector('#conn')?.textContent || ''), null, 3000, 'Reconnecting status');
+  const m = await a.page.evaluate(() => { const r = document.querySelector('#leaveBtn').getBoundingClientRect(), c = document.querySelector('#conn').getBoundingClientRect(); return { right: r.right, top: r.top, w: innerWidth, conn: c.width > 0 }; });
+  assert(m.right <= m.w && m.top >= 0, `Leave is on screen while reconnecting (right edge ${m.right} of ${m.w})`);
+  assert(m.conn, 'the reconnecting indicator shows');
+  await noSideways(a, 'reconnecting');
+  await shot(a, '13-offline-phone');
+});
+
+scenario('a swap never blanks the discard pile, and the card flying to it passes over the hand', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await rig(a, { hands: { 0: H4[0], 1: ['JC', '7C', '8C', '9C'] }, discard: ['10S'], next: ['6H'] });
+  await readyAll([a, b]);
+  for (const p of [a, b]) await p.page.evaluate(() => {
+    window.__frames = [];
+    const tick = () => {
+      const d = document.querySelector('[data-anchor="discard"]');
+      const flying = d.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running');
+      if (flying) {
+        const under = document.querySelector('.stack.disc .card.under');
+        const r = d.getBoundingClientRect();
+        const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('.card');
+        window.__frames.push({ under: under ? under.dataset.face : null, onTop: top === d });
+      }
+      if (window.__frames.length < 400) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await tap(b, '[data-anchor="deck"].click');
+  await until(b, () => S.phase === 'decide', null, 3000, 'holding');
+  await tap(b, '[data-anchor="p:1:0"].click');
+  await until(a, () => S.discardTop === 'JC', null, 3000, 'JC on the pile');
+  await sleep(120);
+  await shot(a, '8-swap-midflight-observer');
+  await sleep(900);
+  for (const p of [a, b]) {
+    const f = await p.page.evaluate(() => window.__frames);
+    assert(f.length > 5, `[${p.label}] the swap animated (${f.length} frames)`);
+    eq([...new Set(f.map((x) => x.under))], ['10S'], `[${p.label}] the old top (10S) shows under the incoming card for the whole flight`);
+    eq(f.filter((x) => !x.onTop).length, 0, `[${p.label}] frames where the flying card was under something`);
+    eq(await p.page.evaluate(() => document.querySelectorAll('.card.under').length), 0, `[${p.label}] the stand-in card is removed after landing`);
+  }
+});
+
+// What the discard pile looks like: an outlined empty slot (no blank card behind it) or a card, and whether it is tappable.
+const pileLook = (p) => p.page.evaluate(() => {
+  const d = document.querySelector('[data-anchor="discard"]'), stack = d.parentElement, deck = document.querySelector('[data-anchor="deck"]');
+  return {
+    face: d.dataset.face, slot: d.classList.contains('empty') && getComputedStyle(d).borderStyle === 'dashed',
+    blankBehind: getComputedStyle(stack, '::before').display !== 'none', tappable: d.classList.contains('click'),
+    sameSize: Math.abs(d.offsetWidth - deck.offsetWidth) < 1 && Math.abs(d.offsetHeight - deck.offsetHeight) < 1,
+    label: document.querySelector('.pile-label.disc').textContent,
+  };
+});
+scenario('an empty discard pile: an outlined slot, nothing to take or match, until the first card lands', async (t) => {
+  const [a, b] = await setup(t, 2);
+  await wsSend(a, { type: 'rig', hands: H4, discard: [], next: ['5H', '9D'] });
+  for (const p of [a, b]) await until(p, () => S.discardTop === null, null, 3000, 'an empty pile');
+  await readyAll([a, b]);
+  for (const p of [a, b]) {
+    eq(await pileLook(p), { face: '', slot: true, blankBehind: false, tappable: false, sameSize: true, label: 'Discard' }, `[${p.label}] the empty pile`);
+    eq(await count(p, '#matchBtn'), 0, `[${p.label}] no Match button with nothing to match`);
+    assert(!/Have a|match/i.test(await p.page.textContent('.prompt')), `[${p.label}] no match hint: ${await p.page.textContent('.prompt')}`);
+  }
+  const hint = await b.page.textContent('.prompt');
+  assert(/draw/i.test(hint) && !/discard|take/i.test(hint), `the first player is told to draw only: ${hint}`);
+  eq(await count(b, '[data-anchor="discard"].click'), 0, 'the pile cannot be tapped');
+  await wsSend(b, { type: 'take' });
+  await waitToast(b, /./);
+  eq((await st(b)).phase, 'draw', 'taking from an empty pile is refused');
+  // The first card lands on the empty slot: the slot stays outlined under it until it lands, never a blank card.
+  await a.page.evaluate(() => {
+    window.__frames = [];
+    const tick = () => {
+      const d = document.querySelector('[data-anchor="discard"]');
+      if (d.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running')) {
+        const u = document.querySelector('.stack.disc .card.under');
+        window.__frames.push({ slot: !!u && u.classList.contains('empty'), blank: getComputedStyle(d.parentElement, '::before').display !== 'none' });
+      }
+      if (window.__frames.length < 400) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await drawSwap(b, 0);
+  await until(a, () => S.discardTop === '6C', null, 3000, 'the first card on the pile');
+  await sleep(900);
+  const f = await a.page.evaluate(() => window.__frames);
+  assert(f.length > 5, `the first card flew onto the pile (${f.length} frames)`);
+  eq([...new Set(f.map((x) => `${x.slot}/${x.blank}`))], ['true/false'], 'during the flight the empty slot shows under the card, with no blank card');
+  eq(await pileLook(a), { face: '6C', slot: false, blankBehind: true, tappable: true, sameSize: true, label: 'Tap to take' }, 'the pile after the first swap');
+  await until(b, () => /Have a 6\?/.test(document.querySelector('.prompt').textContent), null, 2000, 'the match hint once there is a card');
+  eq(await count(a, '#matchBtn'), 1, 'the Match button appears');
+  // Taking the only card empties the pile again: straight back to the slot.
+  await tap(a, '[data-anchor="discard"].click');
+  await until(b, () => S.phase === 'decide' && S.discardTop === null, null, 3000, 'the only discard taken');
+  await sleep(500);
+  eq(await pileLook(b), { face: '', slot: true, blankBehind: false, tappable: false, sameSize: true, label: 'Discard' }, 'the pile is an empty slot again');
+  eq(await count(b, '#matchBtn'), 0, 'no Match button again');
+  await shot(b, 'discard-empty-again');
+});
+
+/* ---------- the game is exactly the screen ---------- */
+const FIT_VIEWS = [[320, 568], [390, 664], [390, 844], [844, 390], [1280, 800]];
+const FIT_HANDS = [4, 7, 12];
+const MIN_TAP = 40;
+const plainHand = (k, off = 0) => Array.from({ length: k }, (_, i) => `${2 + ((i + off) % 9)}${'CDHS'[Math.floor((i + off) / 9) % 4]}`);
+// No document scrolling either way; my hand and the piles fully on screen and clear of the panel; every tappable card big enough;
+// at round end the results and every revealed hand on screen too.
+async function fitCheck(v, what, { piles = true, ended = false, min = MIN_TAP } = {}) {
+  await v.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running'), null, { timeout: 3000, polling: 50 }).catch(() => {});
+  const bad = await v.page.evaluate(({ piles, ended, min }) => {
+    const out = [], d = document.documentElement, dock = document.querySelector('.dock').getBoundingClientRect();
+    const inside = (r) => r.left >= -0.5 && r.top >= -0.5 && r.right <= innerWidth + 0.5 && r.bottom <= innerHeight + 0.5;
+    const underDock = (r) => r.bottom > dock.top + 0.5 && r.top < dock.bottom - 0.5 && r.right > dock.left && r.left < dock.right;
+    if (d.scrollHeight > innerHeight) out.push(`page scrolls down (${d.scrollHeight} > ${innerHeight})`);
+    if (d.scrollWidth > innerWidth) out.push(`page scrolls sideways (${d.scrollWidth} > ${innerWidth})`);
+    const check = (sel, label) => document.querySelectorAll(sel).forEach((el) => {
+      const r = el.getBoundingClientRect(), id = el.dataset.anchor || label;
+      if (!inside(r)) out.push(`${id} off screen (${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)})`);
+      else if (underDock(r)) out.push(`${id} under the panel`);
+    });
+    check('.mine .hand .card', 'my card');
+    if (piles) check('[data-anchor="deck"], [data-anchor="discard"]', 'pile');
+    if (ended) { check('.results', 'results'); check('.seat .card', 'opponent card'); }
+    document.querySelectorAll('.card.click').forEach((el) => { const r = el.getBoundingClientRect(); if (Math.min(r.width, r.height) < min - 0.5) out.push(`${el.dataset.anchor} tappable but only ${Math.round(r.width)}x${Math.round(r.height)}`); });
+    return [...new Set(out)].slice(0, 6);
+  }, { piles, ended, min });
+  eq(bad, [], `[${v.label}] ${what}`);
+}
+for (const n of [2, 4, 6, 10]) scenario(`the game is exactly the screen: ${n} players, hands of ${FIT_HANDS.join('/')} at ${FIT_VIEWS.length} sizes, in peek, play and round end`, async (t) => {
+  const ps = await setup(t, n);
+  const pid = await ps[1].page.evaluate(() => localStorage.getItem('cactus-pid'));
+  // P1's seat, open in one tab per screen size (tabs of one player stay in sync).
+  const views = [];
+  for (const [w, h] of FIT_VIEWS) {
+    const v = await t.player(`P1@${w}x${h}`, { mobile: w < 900, viewport: { width: w, height: h } });
+    await v.ctx.addInitScript((id) => { try { localStorage.setItem('cactus-pid', id); } catch {} }, pid);
+    await v.page.goto(BASE + '#' + ps.code);
+    views.push(v);
+  }
+  for (const v of views) await until(v, () => S && S.you === 1 && S.status === 'peek', null, 8000, 'same seat');
+  const others = Object.fromEntries(ps.map((_, i) => [i, plainHand(4, i)]));
+  const sizes = async (phase, opts) => {
+    for (const k of FIT_HANDS) {
+      await wsSend(ps[0], { type: 'rig', hands: { 1: plainHand(k, 3) } });
+      for (const v of views) {
+        await until(v, (k) => S.players[1].hand.length === k, k, 4000, `${k} cards`);
+        // The known limit: a 12-card hand with 6+ players on a 320x568 screen goes down to 34px wide cards.
+        const min = v.label.endsWith('320x568') && k === 12 && n >= 6 ? 34 : MIN_TAP;
+        await fitCheck(v, `${phase}, ${k} cards`, { ...opts, min });
+        if ((n === 10 && k === 12 && phase !== 'peek') || (n === 2 && k === 4 && v.label.includes('844x390'))) await shot(v, `fit-${n}p-${k}cards-${v.label.split('@')[1]}-${phase}`);
+      }
+    }
+  };
+  await sizes('peek');
+  await rig(ps[0], { hands: others, discard: ['KS'], next: plainHand(12, 20) });
+  for (const p of ps) await wsSend(p, { type: 'ready' });
+  await until(views[0], () => S.status === 'play' && S.turn === 1, null, 4000, 'P1 up');
+  await wsSend(ps[1], { type: 'draw' });
+  await until(views[0], () => S.phase === 'decide', null, 3000, 'P1 holds a card');
+  await sizes('holding a card');
+  // Play the round out: P1 swaps, the next player calls Cactus, everyone else draws and swaps.
+  await wsSend(ps[0], { type: 'rig', hands: { 1: plainHand(4, 3) } });
+  await until(views[0], () => S.players[1].hand.length === 4, null, 3000, 'back to 4');
+  await wsSend(ps[1], { type: 'swap', si: 0 });
+  await until(views[0], () => S.turn !== 1, null, 3000, 'turn passed');
+  await wsSend(ps[(await st(views[0])).turn], { type: 'cactus' });
+  await until(views[0], () => S.cactusBy !== null, null, 3000, 'Cactus called');
+  for (let i = 0; i < n + 2; i++) {
+    const s = await st(views[0]);
+    if (s.status !== 'play') break;
+    await wsSend(ps[s.turn], { type: 'draw' });
+    await until(views[0], () => S.phase === 'decide' || S.status !== 'play', null, 3000, 'drawn');
+    await wsSend(ps[s.turn], { type: 'swap', si: 1 });
+    await until(views[0], (tn) => S.turn !== tn || S.status !== 'play', s.turn, 3000, 'swapped');
+  }
+  for (const v of views) await until(v, () => S.status === 'roundEnd', null, 4000, 'round end');
+  await sleep(1900); // past the Cactus banner
+  await sizes('round end', { piles: false, ended: true });
+}, 180000);
 
 /* ---------- nudge: real clients, real server, real socket ---------- */
 // Text of the Nudge button as the player sees it, or null when there is none.
@@ -1508,7 +2012,7 @@ scenario('Cactus last turn: a matched Jack still queued when the round ends is d
     const t = new T(sc.name);
     let err = null;
     try {
-      await Promise.race([sc.fn(t), sleep(90000).then(() => { throw new Fail('scenario timed out (90s)'); })]);
+      await Promise.race([sc.fn(t), sleep(sc.timeout).then(() => { throw new Fail(`scenario timed out (${sc.timeout / 1000}s)`); })]);
     } catch (e) { err = e instanceof Fail ? e.message : `exception: ${e.stack || e}`; }
     await sleep(200);
     const msgs = [...(err ? [err] : []), ...t.soft, ...[...new Set(t.errors)].slice(0, 5)];
