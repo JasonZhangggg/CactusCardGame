@@ -26,7 +26,7 @@ function ensureDeck(s) {
 function deal(s) {
   s.deck = fullDeck(s.players.length);
   s.players.forEach((p) => { p.hand = [s.deck.pop(), s.deck.pop(), s.deck.pop(), s.deck.pop()]; p.ready = false; p.peeked = []; });
-  s.discard = [s.deck.pop()];
+  s.discard = [];
   Object.assign(s, { status: "peek", round: s.round + 1, phase: "draw", drawn: null, drawnFrom: null, power: null, queue: [], cactusBy: null, turnsLeft: null });
   fx(s, [], "deal");
   log(s, `Round ${s.round}: dealt. Peek at ${s.peekCount} card${s.peekCount === 1 ? "" : "s"}.`);
