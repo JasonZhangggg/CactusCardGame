@@ -1046,7 +1046,12 @@ function planGlide(before) {
   return (skip = new Set()) => {
     for (const [el, dx, dy, s] of plan) {
       if (skip.has(el.dataset.anchor)) continue;
-      el._glide = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s})` }, { transform: 'translate(0,0) scale(1)' }], { duration: 380, easing: 'cubic-bezier(.45,0,.3,1)', composite: 'add' });
+      const a = el._glide = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s})` }, { transform: 'translate(0,0) scale(1)' }], { duration: 380, easing: 'cubic-bezier(.45,0,.3,1)', composite: 'add' });
+      // Rendering is a long task (fitTable measures dozens of layouts) and the first frame after it carries the time it was
+      // due, up to the whole task earlier, so an animation started in it opens well into the glide. The card is held at its
+      // old place through that frame and set going in the next, whose time is current.
+      a.pause();
+      requestAnimationFrame(() => requestAnimationFrame(() => { if (a.playState === 'paused') a.play(); }));
     }
   };
 }

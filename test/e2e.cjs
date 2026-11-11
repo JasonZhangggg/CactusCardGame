@@ -2190,37 +2190,48 @@ scenario('card places: no card moves through peek, play, matches, penalties, an 
   await kept('the next round dealt');
 }, 180000);
 
-// Samples three of my cards every frame while something changes the table, then checks the motion a player sees:
-// no frame jumps more than a fraction of a card, and the cards never pass each other.
+// Samples three of my cards every frame while something changes the table, then checks the motion a player sees.
+// Judged in time, not frames: a busy machine drops frames, and a card legitimately covers more ground across a long gap.
+// A jump is a displacement faster than the glide's own steepest moment (cubic-bezier(.45,0,.3,1) peaks at 2.43x the
+// average speed) over the card's travel in 380ms; the cards must also never pass each other.
 async function smooth(p, what, act) {
   await settle(p);
   await p.page.evaluate(() => {
     const me = S.you, t0 = performance.now();
+    let moved = false, still = t0;
     window.__frames = [];
-    const tick = () => {
-      __frames.push([0, 1, 2].map((i) => { const r = document.querySelector(`[data-anchor="p:${me}:${i}"]`).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width }; }));
-      if (performance.now() - t0 < 1400) requestAnimationFrame(tick);
+    window.__sampling = true;
+    // The frame's own time, not the clock when this callback got to run: a late callback still reads the position of its frame.
+    // On a loaded machine the change can arrive late, so sampling goes on until it has happened and settled (or 8s).
+    const tick = (ts) => {
+      const row = [0, 1, 2].map((i) => { const r = document.querySelector(`[data-anchor="p:${me}:${i}"]`).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, t: ts }; });
+      const last = __frames[__frames.length - 1]?.[0];
+      if (last && Math.hypot(row[0].x - last.x, row[0].y - last.y) + Math.abs(row[0].w - last.w) > 0.3) { moved = true; still = ts; }
+      __frames.push(row);
+      if (ts - t0 < 8000 && (ts - t0 < 1400 || !moved || ts - still < 400)) requestAnimationFrame(tick); else window.__sampling = false;
     };
     requestAnimationFrame(tick);
   });
   await act();
-  await sleep(1500);
+  for (let i = 0; i < 100 && await p.page.evaluate(() => window.__sampling); i++) await sleep(100);
   const f = await p.page.evaluate(() => __frames);
-  let jump = 0, order = 0, moving = 0;
-  for (let i = 1; i < f.length; i++) {
-    for (let k = 0; k < 3; k++) {
-      const step = Math.hypot(f[i][k].x - f[i - 1][k].x, f[i][k].y - f[i - 1][k].y) / Math.min(f[i][k].w, f[i - 1][k].w);
-      jump = Math.max(jump, step);
+  assert(f.length > 8, `[${p.label}] ${what}: only ${f.length} frames sampled`);
+  let worst = 0, order = 0;
+  for (let k = 0; k < 3; k++) {
+    const dist = (i, j) => Math.hypot(f[i][k].x - f[j][k].x, f[i][k].y - f[j][k].y);
+    let reach = 0;
+    for (let i = 1; i < f.length; i++) reach = Math.max(reach, dist(i, 0));
+    for (let i = 1; i < f.length; i++) {
+      const allowed = 2.5 * reach * (f[i][k].t - f[i - 1][k].t) / 380;
+      const over = dist(i, i - 1) - allowed;
+      worst = Math.max(worst, over / Math.min(f[i][k].w, f[i - 1][k].w));
     }
-    if (Math.hypot(f[i][0].x - f[i - 1][0].x, f[i][0].y - f[i - 1][0].y) + Math.abs(f[i][0].w - f[i - 1][0].w) >= 0.5) moving++;
   }
-  for (const [c0, c1, c2] of f) if (!(c0.x < c1.x && c0.y < c2.y)) order++;
   const a = f[0][0], z = f[f.length - 1][0];
-  assert(f.length > 40, `[${p.label}] ${what}: only ${f.length} frames sampled`);
+  for (const [c0, c1, c2] of f) if (!(c0.x < c1.x && c0.y < c2.y)) order++;
   assert(Math.abs(a.w - z.w) > 3 || Math.hypot(a.x - z.x, a.y - z.y) > 10, `[${p.label}] ${what}: nothing changed size or place, so nothing was tested`);
   // Without the glide the cards jump one to two card widths in a single frame.
-  assert(jump <= 0.4, `[${p.label}] ${what}: a card jumped ${Math.round(jump * 100)}% of its width in one frame (${f.length} frames)`);
-  assert(moving >= 6, `[${p.label}] ${what}: the change took only ${moving} frames`);
+  assert(worst <= 0.12, `[${p.label}] ${what}: a card jumped ${Math.round(worst * 100)}% of its width faster than the glide moves (${f.length} frames)`);
   eq(order, 0, `[${p.label}] ${what}: frames where slot 0 was not left of slot 1 and above slot 2`);
 }
 
