@@ -568,7 +568,14 @@ function banner(big, small) {
   document.body.append(el);
   setTimeout(() => el.remove(), 1900);
 }
-function shake(el) { if (el && !calm()) el.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-4px)' }, { transform: 'translateX(4px)' }, { transform: 'translateX(0)' }], { duration: 220, easing: 'ease-out' }); }
+// Attention on a card without moving it: an outline fades in and out (outlines never change the box).
+function ring(el, rgb, duration) {
+  if (!el) return;
+  const on = `rgb(${rgb})`, off = `rgba(${rgb},0)`;
+  el._ring?.cancel();
+  el._ring = el.animate([{ outline: `3px solid ${off}`, outlineOffset: '2px' }, { outline: `3px solid ${on}`, outlineOffset: '2px', offset: 0.2 }, { outline: `3px solid ${on}`, outlineOffset: '4px', offset: 0.7 }, { outline: `3px solid ${off}`, outlineOffset: '4px' }], { duration, easing: 'ease-out' });
+}
+const shake = (el) => ring(el, '169,80,43', 450);
 function nudgePrompt() {
   const p = $('.prompt');
   if (!p || calm()) return;
@@ -637,7 +644,7 @@ const avatar = (i, name, cls = '') => `<span class="av ${cls}" aria-hidden="true
 function showScreen(root) {
   const app = $('#app'), had = app.firstChild;
   app.replaceChildren(root);
-  if (had && !calm()) root.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'none' }], { duration: 320, easing: EASE });
+  if (had && !calm()) root.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 320, easing: EASE });
 }
 function renderHeader() {
   const box = $('#hdr');
@@ -928,7 +935,7 @@ function buildTable() {
       }
 
       // instruction and actions
-      if (pTitle.textContent !== L.title && pTitle.textContent && !calm()) prompt.animate([{ opacity: 0.35, transform: 'translateY(3px)' }, { opacity: 1, transform: 'none' }], { duration: 220, easing: EASE });
+      if (pTitle.textContent !== L.title && pTitle.textContent && !calm()) prompt.animate([{ opacity: 0.35 }, { opacity: 1 }], { duration: 220, easing: EASE });
       setText(pTitle, L.title); setText(pHint, L.hint);
       prompt.hidden = !L.title;
       tog(dock, 'ask', L.cactusAsk || L.leaveAsk);
@@ -1110,12 +1117,7 @@ function slapBack(card, home, pile, start) {
     { transform: first, offset: 0 }, { transform: at(s * 1.12, -5), offset: 0.24 }, { transform: at(s * 0.97, 1), offset: 0.3 },
     { transform: at(s, 0), offset: 0.34 }, { transform: at(s, 0), offset: 0.7 }, { transform: 'none', offset: 1 },
   ], { duration: 1500, easing: 'cubic-bezier(.3,.7,.2,1)' });
-  const wobble = setTimeout(() => pile.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-5px)' }, { transform: 'translateX(5px)' }, { transform: 'translateX(0)' }], { duration: 240 }), 540);
-  a.onfinish = a.oncancel = () => { clearTimeout(wobble); el.remove(); home.style.visibility = ''; flip(home); };
-}
-function wiggle(el) {
-  if (!el || calm()) return;
-  el.animate([{ transform: 'none' }, { transform: 'translateY(-8px) rotate(-3deg)', offset: 0.3 }, { transform: 'translateY(-8px) rotate(3deg)', offset: 0.7 }, { transform: 'none' }], { duration: 1000, easing: 'ease-in-out' });
+  a.onfinish = a.oncancel = () => { el.remove(); home.style.visibility = ''; flip(home); };
 }
 const isExchange = (ms) => ms.length === 2 && ms[0].from === ms[1].to && ms[0].to === ms[1].from;
 function animate(before, fresh) {
@@ -1141,7 +1143,7 @@ function animate(before, fresh) {
       fly(el, before[mv.from], (fx.kind === 'move' && !isExchange(fx.moves) ? n * 120 : 0) + (miss ? 1500 : 0));
       if (mv.to === 'held' && mv.from === 'deck' && el.dataset.face !== 'X') turnOver(el, 420);
     });
-    if (fx.kind === 'peek' && fx.by !== me) wiggle(q(`p:${fx.pi}:${fx.si}`));
+    if (fx.kind === 'peek' && fx.by !== me) ring(q(`p:${fx.pi}:${fx.si}`), '85,120,87', 1000);
     if (fx.kind === 'match') {
       const slot = `p:${fx.who}:${fx.si}`;
       moved.add(slot); moved.add('discard');
@@ -1207,16 +1209,22 @@ function buzz(pattern) {
   ui.buzzAt = now;
   try { navigator.vibrate?.(pattern); } catch {}
 }
-const whoEl = (i) => document.querySelector(`[data-who="${i}"]`);
 // One running animation per element: each impulse replaces the last one, a little stronger while they keep coming.
-function impulse(el, frames, duration) {
-  if (!el || calm()) return;
+// Only name plates move. With reduced motion the target's plate just tints.
+function impulse(el, frames, duration, tint) {
+  if (!el || (calm() && !tint)) return;
   const now = Date.now();
   el._n = now - (el._at || 0) < 900 ? Math.min((el._n || 1) + 1, 6) : 1;
   el._at = now;
   el._shake?.cancel();
-  el._shake = el.animate(frames(1 + (el._n - 1) * 0.18), { duration, easing: 'ease-out' });
+  const g = 1 + (el._n - 1) * 0.18;
+  const kf = frames(g).map((f) => {
+    const t = tint && f.transform !== 'none' ? { backgroundColor: 'var(--sage-tint-2)', borderColor: 'var(--sage)' } : {};
+    return calm() ? { offset: f.offset, ...t } : { ...f, ...t };
+  });
+  el._shake = el.animate(kf, { duration, easing: 'ease-out' });
 }
+const plateOf = (i) => (i === S.you ? $('.mine .plate') : document.querySelector(`[data-who="${i}"] .plate`));
 // Incoming {type:'nudge', from, to:[...]}: the nudged player can't miss it; everyone sees who poked whom.
 function onNudge(m) {
   if (!S) return;
@@ -1230,11 +1238,11 @@ function onNudge(m) {
     toast(n > 1 ? `${name} nudged you ×${n}` : `${name} nudged you`, 'sage', 'nudge:' + m.from);
     buzz([30, 50, 30]);
     if (document.hidden && !ui.titleFlash) flashTitle(`${name} nudged you`);
-    impulse($('.dock'), (g) => [{ transform: 'none' }, { transform: `translateX(${-6 * g}px)` }, { transform: `translateX(${5 * g}px)` }, { transform: `translateX(${-3 * g}px)` }, { transform: 'none' }], 380);
-    impulse($('.mine .hand'), (g) => [{ transform: 'none' }, { transform: `translateY(${-7 * g}px)`, offset: 0.35 }, { transform: 'translateY(1px)', offset: 0.7 }, { transform: 'none' }], 420);
+    // Never the cards, hand, seat or panel: players are memorising positions.
+    impulse(plateOf(me), (g) => [{ transform: 'none', offset: 0 }, { transform: `translateX(${-11 * g}px) rotate(${-3 * g}deg)`, offset: 0.12 }, { transform: `translateX(${10 * g}px) rotate(${2.5 * g}deg)`, offset: 0.3 }, { transform: `translateX(${-7 * g}px) rotate(${-1.5 * g}deg)`, offset: 0.48 }, { transform: `translateX(${4 * g}px)`, offset: 0.66 }, { transform: `translateX(${-2 * g}px)`, offset: 0.82 }, { transform: 'none', offset: 1 }], 560, true);
   }
-  for (const i of to) if (i !== me) impulse(whoEl(i), (g) => [{ transform: 'none' }, { transform: `translateY(${-5 * g}px) rotate(${-2 * g}deg)`, offset: 0.3 }, { transform: `rotate(${1.5 * g}deg)`, offset: 0.65 }, { transform: 'none' }], 440);
-  if (m.from !== me && !to.includes(m.from)) impulse(whoEl(m.from), (g) => [{ transform: 'none' }, { transform: `translateX(${3 * g}px)`, offset: 0.4 }, { transform: 'none' }], 260);
+  for (const i of to) if (i !== me) impulse(plateOf(i), (g) => [{ transform: 'none' }, { transform: `translateY(${-3 * g}px) rotate(${-2 * g}deg)`, offset: 0.3 }, { transform: `rotate(${1.5 * g}deg)`, offset: 0.65 }, { transform: 'none' }], 440);
+  if (m.from !== me && !to.includes(m.from)) impulse(plateOf(m.from), (g) => [{ transform: 'none' }, { transform: `rotate(${2 * g}deg)`, offset: 0.4 }, { transform: 'none' }], 260);
 }
 function flashTitle(text) {
   clearInterval(ui.titleFlash);

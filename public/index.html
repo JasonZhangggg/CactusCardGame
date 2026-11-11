@@ -127,16 +127,16 @@ input:focus{outline:none;border-color:var(--sage-deep)}
 .card.drag,.pile-col.drag{cursor:grab;touch-action:none}
 .card.click{cursor:pointer;outline:2px solid var(--sage);outline-offset:2px;animation:pulse 1.6s var(--ease-io) infinite}
 @keyframes pulse{50%{outline-offset:5px;outline-color:rgba(127,156,128,.3)}}
-.card.press{transform:scale(.95);transition-duration:.08s}
-.card.sel{animation:none;outline:3px solid var(--sage-deep);outline-offset:3px;transform:translateY(-5px)}
-.card.sent{animation:none;outline:2px solid var(--sage-deep);outline-offset:2px;opacity:.7;transform:translateY(-3px);cursor:progress}
+.card.press{transform:scale(.97);transition-duration:.08s}
+.card.sel{animation:none;outline:3px solid var(--sage-deep);outline-offset:3px}
+.card.sent{animation:none;outline:2px solid var(--sage-deep);outline-offset:2px;opacity:.7;cursor:progress}
 .card.locked{opacity:.75}
 .card.lifted{opacity:.22;animation:none;outline:none}
 .card.sm.click{outline-offset:1px}
 .card.sm.click{animation-name:pulse-sm}
 @keyframes pulse-sm{50%{outline-offset:3px;outline-color:rgba(127,156,128,.3)}}
 .card.drop-ok{animation:none;outline:2px dashed var(--sage);outline-offset:4px}
-.card.drop-hover{outline:2px solid var(--sage-deep);outline-offset:5px;transform:scale(1.06)}
+.card.drop-hover{outline:2px solid var(--sage-deep);outline-offset:5px}
 .card.empty.drop-ok{background:var(--sage-tint)}
 body.busy .card.click{animation:none}
 .ghost{position:fixed;margin:0;z-index:85;pointer-events:none;transform-origin:50% 50%;box-shadow:0 14px 28px -12px rgba(27,32,29,.35),0 2px 6px rgba(27,32,29,.1);will-change:transform}

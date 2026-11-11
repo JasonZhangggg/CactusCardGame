@@ -1027,7 +1027,7 @@ scenario('Queen reveal: big card for the peeker only, dismissed by a tap', async
   await until(b, () => document.querySelector('[data-anchor="p:0:2"]').dataset.face === 'X', null, 1000, 'card face-down again');
 });
 
-scenario('a Queen peek makes nobody send a nudge; the peeked card wiggles for the others', async (t) => {
+scenario('a Queen peek makes nobody send a nudge; the peeked card gets an outline, not a wiggle, for the others', async (t) => {
   const ps = await setup(t, 3);
   const [a, b, c] = ps;
   await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['QC', '2C', '3C', '4C'], 2: H4[2] }, discard: ['10H'], next: ['9H'] });
@@ -1035,9 +1035,16 @@ scenario('a Queen peek makes nobody send a nudge; the peeked card wiggles for th
   for (const p of ps) await p.page.evaluate(() => { const real = ws.send.bind(ws); window.__sent = []; ws.send = (m) => { window.__sent.push(JSON.parse(m).type); real(m); }; });
   await drawSwap(b, 0);
   await until(b, () => S.phase === 'power' && S.power === 'Q', null, 3000, 'queen power');
+  await sleep(1500);
+  // The Queen itself legitimately flies to the discard pile; the hands and the peeked card must stay put.
+  const still = [a, c].map((p) => sampleBoxes(p, 1000, '.hand .card, .hand, .seat, .mine, .opps'));
   await tap(b, '[data-anchor="p:0:2"].click');
-  for (const p of [a, c]) await until(p, () => [...document.querySelector('[data-anchor="p:0:2"]').getAnimations()].some((x) => x.constructor === Animation), null, 2000, 'the peeked card wiggles');
-  await sleep(1200);
+  for (const p of [a, c]) await until(p, () => [...document.querySelector('[data-anchor="p:0:2"]').getAnimations()].some((x) => x.constructor === Animation), null, 2000, 'the peeked card shows an indicator');
+  await sleep(500);
+  for (const p of [a, c]) eq(await p.page.evaluate(() => { const cs = getComputedStyle(document.querySelector('[data-anchor="p:0:2"]')); return cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0; }), true, `[${p.label}] the outline indicator is visible mid-peek`);
+  await sleep(900);
+  for (const p of [a, c]) eq(await p.page.evaluate(() => [...document.querySelector('[data-anchor="p:0:2"]').getAnimations()].filter((x) => x.constructor === Animation).length), 0, `[${p.label}] the indicator lasts about a second`);
+  await stillBoxes(still[0], 'peek seen by P0'); await stillBoxes(still[1], 'peek seen by P2');
   for (const p of ps) {
     eq((await p.page.evaluate(() => window.__sent)).filter((x) => x === 'nudge'), [], `[${p.label}] sent no nudge`);
     eq((await toasts(p)).filter((x) => /nudge/i.test(x)), [], `[${p.label}] no nudge toast or nudge error`);
@@ -1519,6 +1526,22 @@ async function seesNudge(p, expected, what) {
 }
 // Animations a script started (WAAPI), as opposed to the CSS transitions and keyframes that also run on these elements.
 const scripted = (p, sel) => p.page.evaluate((sel) => [...document.querySelector(sel).getAnimations()].filter((x) => x.constructor === Animation).length, sel);
+// Samples every card and every card container each frame; resolves with the largest drift from the first frame.
+const BOX_SEL = '.card, .hand, .seat, .mine, .dock, .prompt, .zone, .center, .opps, .play, .stack, .pile-col, .held';
+const sampleBoxes = (p, ms, sel = BOX_SEL) => p.page.evaluate(([sel, ms]) => new Promise((done) => {
+  const snap = () => [...document.querySelectorAll(sel)].map((e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; });
+  const first = snap(), t0 = performance.now();
+  let worst = 0, n = 0;
+  const tick = () => {
+    const now = snap();
+    if (now.length !== first.length) worst = Infinity;
+    else now.forEach((b, i) => b.forEach((v, k) => { worst = Math.max(worst, Math.abs(v - first[i][k])); }));
+    n++;
+    if (performance.now() - t0 < ms) requestAnimationFrame(tick); else done({ worst, n, count: first.length });
+  };
+  requestAnimationFrame(tick);
+}), [sel, ms]);
+const stillBoxes = async (pending, what) => { const r = await pending; assert(r.n > 10 && r.count > 8, `${what}: sampled ${r.n} frames of ${r.count} boxes`); assert(r.worst <= 0.5, `${what}: something moved or resized by ${r.worst.toFixed(2)}px`); };
 const nudgeToasts = async (p) => (await toasts(p)).filter((x) => /nudged/.test(x));
 // Starts a 3-player round (P0 dealt, P1 is up), everyone ready.
 async function nudgeTable(t) {
@@ -1590,11 +1613,14 @@ scenario('nudge button: offered to the right people in lobby, peek, play, a queu
 
 scenario('a real nudge: the target is told and shakes, a bystander sees the poke, the sender gets no error', async (t) => {
   const [a, b, c] = await nudgeTable(t);
+  await sleep(2500); // let the deal finish flying
+  const still = [b, c].map((p) => sampleBoxes(p, 800));
   await tap(a, '#nudgeBtn');
   await waitToast(b, /^P0 nudged you$/);
-  await until(b, () => [...document.querySelector('.dock').getAnimations()].some((x) => x.constructor === Animation), null, 1000, 'the target panel shakes');
-  await until(c, () => [...document.querySelector('[data-who="1"]').getAnimations()].some((x) => x.constructor === Animation), null, 1000, "the bystander sees P1's seat poked");
+  await until(b, () => [...document.querySelector('.mine .plate').getAnimations()].some((x) => x.constructor === Animation), null, 1000, 'the target name plate shakes');
+  await until(c, () => [...document.querySelector('[data-who="1"] .plate').getAnimations()].some((x) => x.constructor === Animation), null, 1000, "the bystander sees P1's name plate poked");
   await sleep(600);
+  await stillBoxes(still[0], 'target'); await stillBoxes(still[1], 'bystander');
   eq(await nudgeToasts(c), [], 'a bystander gets no toast');
   eq(await nudgeToasts(a), [], 'the sender gets no nudge toast');
   eq(await toasts(a), [], 'the sender gets no error');
@@ -1604,6 +1630,8 @@ scenario('nudge spam: five real clicks make a combo and one counting toast; the 
   const [a, b] = await nudgeTable(t);
   await a.page.evaluate(() => { window.__dis = 0; new MutationObserver((rs) => { for (const r of rs) if (r.target.id === 'nudgeBtn' && r.target.disabled) window.__dis++; }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['disabled'] }); });
   const moving = [];
+  await sleep(2500);
+  const still = [b, a].map((p) => sampleBoxes(p, 800));
   for (let i = 0; i < 5; i++) {
     await tap(a, '#nudgeBtn');
     moving.push(await scripted(a, '#nudgeBtn'));
@@ -1614,6 +1642,8 @@ scenario('nudge spam: five real clicks make a combo and one counting toast; the 
   eq(await a.page.evaluate(() => { const c = document.querySelector('#nudgeBtn .combo'); return [c.textContent, c.classList.contains('on')]; }), ['×5', true], 'the sender combo reads ×5');
   await until(b, () => [...document.querySelectorAll('#toasts .toast')].some((x) => x.textContent === 'P0 nudged you ×5'), null, 4000, 'the toast to count up to ×5');
   await sleep(400);
+  await stillBoxes(still[0], 'target during five nudges'); await stillBoxes(still[1], 'sender during five nudges');
+  eq(await b.page.evaluate(() => [...document.querySelector('.mine .plate').getAnimations()].filter((x) => x.constructor === Animation).length <= 1), true, 'one running shake on the plate, restarted');
   eq(await nudgeToasts(b), ['P0 nudged you ×5'], 'one toast, not five');
   eq(await toasts(a), [], 'the sender sees no error');
   await until(a, () => !document.querySelector('#nudgeBtn .combo').classList.contains('on'), null, 2500, 'the combo to settle');
@@ -1637,11 +1667,12 @@ scenario('nudge with reduced motion: the toast still shows and nothing is left m
   await readyAll([a, b]);
   for (let i = 0; i < 3; i++) await tap(a, '#nudgeBtn');
   await waitToast(b, /^P0 nudged you( ×\d)?$/);
+  await until(b, () => [...document.querySelector('.mine .plate').getAnimations()].some((x) => x.constructor === Animation && x.effect.getKeyframes().every((k) => !k.transform || k.transform === 'none') && x.effect.getKeyframes().some((k) => k.backgroundColor)), null, 1500, 'a non-moving tint on the name plate');
   await until(b, () => /×3$/.test(document.querySelector('#toasts .toast')?.textContent || ''), null, 3000, 'the toast to count to ×3');
   eq(await a.page.evaluate(() => document.querySelector('#nudgeBtn .combo').textContent), '×3', 'the combo still counts');
   await sleep(1000);
   for (const p of [a, b]) eq(await p.page.evaluate(() => document.getAnimations().filter((x) => x.constructor === Animation).length), 0, `[${p.label}] no scripted animation left running`);
-  eq(await b.page.evaluate(() => [...document.querySelectorAll('.dock, .mine .hand, [data-who]')].filter((e) => e.style.transform).length), 0, 'nothing is left displaced');
+  eq(await b.page.evaluate(() => [...document.querySelectorAll('.dock, .mine .hand, [data-who], .plate')].filter((e) => e.style.transform).length), 0, 'nothing is left displaced');
 });
 
 /* ---------- sound ---------- */
