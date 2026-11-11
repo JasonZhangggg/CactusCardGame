@@ -1261,7 +1261,7 @@ scenario('sound: right and wrong matches are heard at the whole table', async (t
   await sfxClear(ps);
   await tap(a, '#matchBtn');
   await tap(a, '[data-anchor="p:0:1"].click');
-  for (const p of ps) await until(p, () => S.players[0].hand.length === 5, null, 3000, 'penalty');
+  for (const p of ps) await until(p, () => S.players[0].hand[0] !== null, null, 3000, 'penalty card fills the slot the match emptied');
   await sleep(300);
   for (const p of ps) {
     const s = (await sfx(p)).filter((x) => x.name !== 'tap');
