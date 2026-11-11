@@ -152,6 +152,22 @@ test("a player with no cards left puts the drawn card in an empty slot; others c
   bad(s, "p0", { type: "swap", si: 1 });
 });
 
+test("a deal leaves the discard pile empty: only the deck can be drawn from", () => {
+  for (const [n, decks] of [[2, 1], [9, 2]]) {
+    const s = table(n);
+    deal(s);
+    assert.deepEqual(s.discard, []);
+    assert.equal(s.deck.length, 54 * decks - 4 * n, `${n} players: ${decks} deck(s), 4 cards each`);
+    assert.equal(view(s, "p0", allOnline(s)).discardTop, null);
+    Object.assign(s, { status: "play", turn: 0, phase: "draw" }); s.players.forEach((p) => (p.ready = true));
+    const before = JSON.stringify(s);
+    assert.match(act(s, "p0", { type: "take" }, allOnline(s)), /not your turn to draw/);
+    assert.match(act(s, "p1", { type: "match", si: 0 }, allOnline(s)), /Nothing to match/);
+    assert.equal(JSON.stringify(s), before, "refusals change nothing and cost no penalty card");
+    ok(s, "p0", { type: "draw" });
+  }
+});
+
 test("deck exhaustion reshuffles the discard pile minus its top", () => {
   const s = table(2, { deck: [], discard: ["2D", "3D", "4D", "5D"] });
   setRandom(mulberry32(3));
@@ -419,7 +435,7 @@ function sensible(g, r, pCactus = 0.03, matchers = g.s.players) {
   const id = s.players[s.turn].id;
   if (s.phase === "draw") {
     if (r() < pCactus && s.cactusBy === null) return [id, { type: "cactus" }];
-    return [id, { type: r() < 0.25 ? "take" : "draw" }];
+    return [id, { type: r() < 0.25 && s.discard.length ? "take" : "draw" }];
   }
   const h = s.players[s.turn].hand;
   const full = h.map((c, k) => (c ? k : -1)).filter((k) => k >= 0), empty = h.map((c, k) => (c ? -1 : k)).filter((k) => k >= 0);
@@ -531,7 +547,7 @@ function applyMove(g, pid, m) {
     g.base = expectedMultiset(s.players.length);
     assert.equal(s.deck.length + s.discard.length + 4 * s.players.length, 54 * deckCount(s.players.length));
     assert.ok(s.players.every((p) => p.hand.length === 4));
-    assert.equal(s.discard.length, 1);
+    assert.equal(s.discard.length, 0, "a deal leaves the discard pile empty");
   }
   if (m.type === "leave" && g.base && leaverHand) leaverHand.forEach((c) => c && g.base.set(c, g.base.get(c) - 1));
   if (g.base) assert.ok(sameMultiset(multisetOf(s), g.base), `cards not conserved after ${JSON.stringify(m)}: ${diffMultiset(multisetOf(s), g.base)}`);
