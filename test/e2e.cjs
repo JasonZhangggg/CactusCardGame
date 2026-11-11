@@ -202,7 +202,7 @@ async function closeAndExpectAway(t, host, gone, idx) {
 /* ---------- card places: a slot's grid cell depends only on its index ---------- */
 // Where the player sees each slot of player pi's hand: {slot, row, col, face}, measured from the settled DOM
 // (card centres relative to the hand container, divided by the card pitch).
-const settle = (p) => p.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && x.playState === 'running'), null, { timeout: 4000, polling: 50 }).catch(() => {});
+const settle = (p) => p.page.waitForFunction(() => !document.getAnimations().some((x) => x.constructor === Animation && (x.playState === "running" || x.playState === "paused")), null, { timeout: 4000, polling: 50 }).catch(() => {});
 async function cells(p, pi) {
   await settle(p);
   return p.page.evaluate((pi) => {
