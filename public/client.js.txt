@@ -27,6 +27,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const q = (anchor) => document.querySelector(`[data-anchor="${anchor}"]`);
 const names = (ps) => ps.map((p) => p.name).join(', ');
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const an = (r) => (/^(A|8)/.test(r) ? 'an ' : 'a ') + r; // "an Ace", "an 8", "a 7"
 
 let pid = store.get('cactus-pid');
 if (!pid) { pid = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => (b % 36).toString(36)).join(''); store.set('cactus-pid', pid); }
@@ -39,7 +40,7 @@ let drag = null;         // a pointer drag in progress
 let landing = null;      // where a dropped card visually landed, for the next animation
 let view = null;         // the current screen: { kind, root, update }
 let side = null;         // scoreboard, log and rules; persists across screens
-let lastFx = null, wasMyTurn = false, suppressClick = false;
+let lastFx = null, wasMyTurn = false, suppressClick = false, leftNote = null;
 const ui = { mode: null, sel: [], flash: {}, cactusAsk: false, cactusTimer: 0, leaveAsk: false, leaveTimer: 0, reveal: null, combo: 0, comboAt: 0, comboTimer: 0, buzzAt: 0, nudged: {}, titleFlash: 0 };
 const CACTUS_PATH = 'M14 27V8a2 2 0 0 1 4 0v19z M14 19h-4a2.5 2.5 0 0 1-2.5-2.5V12a1.5 1.5 0 0 1 3 0v4H14z M18 15h3.5v-4a1.5 1.5 0 0 1 3 0v4.5A2.5 2.5 0 0 1 22 18h-4z';
 
@@ -78,7 +79,7 @@ function syncList(parent, keys, make, update) {
 function send(m) { if (ws && ws.readyState === 1 && online) { ws.send(JSON.stringify(m)); return true; } return false; }
 function route() {
   const hash = location.hash.replace('#', '').toUpperCase();
-  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  if (ws) { ws.onclose = null; ws.onmessage = null; ws.close(1000); ws = null; }
   clearTimeout(retryTimer);
   cancelDrag(); clearPending(false); closeReveal(true);
   S = null; L = null; view = null; side = null; lastFx = null; wasMyTurn = false; online = false;
@@ -86,7 +87,7 @@ function route() {
   document.body.classList.remove('offline');
   code = /^[A-Z0-9]{4,8}$/.test(hash) ? hash : null;
   renderHeader();
-  if (!code) return showEntry();
+  if (!code) { const n = leftNote; leftNote = null; return showEntry(n ? n.msg : '', n ? { code: n.code, calm: true } : {}); }
   showLoading();
   connect();
 }
@@ -159,6 +160,7 @@ function legal() {
       const chooser = S.players[S.chooserIdx];
       if (S.chooserIdx === me) say('You won the round', 'Pick how many cards everyone peeks at, then deal the next round.');
       else if (A.canDeal) say(`Round ${S.round} is over`, `${chooser?.name || 'The winner'} is away, so you can deal instead.`);
+      else if (!chooserHere) say(`Round ${S.round} is over`, `${chooser?.name || 'The winner'} is away, so ${S.players[S.hostIdx]?.name || 'the host'} picks how many cards everyone peeks at and deals.`);
       else say(`Round ${S.round} is over`, `${chooser?.name || 'The winner'} won, so they pick how many cards everyone peeks at and deal.`);
     }
     return finish(A);
@@ -192,7 +194,7 @@ function legal() {
   const locked = (pi) => pi === S.cactusBy;
   const lockMsg = "The Cactus caller's cards are locked.";
   const fromMatch = mp && !ap.own ? ' (from your match)' : '';
-  const matchHint = canMatch ? `Have a ${topR}? Drag it onto the pile to match.` : '';
+  const matchHint = canMatch ? `Have ${an(topR)}? Drag it onto the pile to match.` : '';
   const join = (...xs) => xs.filter(Boolean).join(' ');
 
   // Matching is the speed move: drag any of your cards onto the pile whenever it's allowed.
@@ -200,7 +202,7 @@ function legal() {
 
   if (ui.mode === 'match' && canMatch) {
     for (const [pi, si] of cardsOf(me)) A.tap.set(slot(pi, si), { msg: { type: 'match', si }, endMatch: true });
-    say('Tap the card to throw on the pile', `Only a ${topR} matches. A wrong guess costs you a penalty card.`);
+    say('Tap the card to throw on the pile', `Only ${an(topR)} matches. A wrong guess costs you a penalty card.`);
   } else if (mp === 'J') {
     const ok = S.players.flatMap((_, pi) => (locked(pi) ? [] : cardsOf(pi)));
     for (const [pi, si] of ok) {
@@ -263,6 +265,12 @@ function finish(A) {
     const label = others.length === 1 ? `Nudge ${S.players[others[0]].name}` : `Nudge ${others.length} players`;
     A.buttons.push({ id: 'nudgeBtn', label, cls: 'nudge', run: sendNudge,
       html: `<svg class="poke" viewBox="0 0 32 32" aria-hidden="true"><path d="${CACTUS_PATH}" fill="currentColor"/></svg><span>${esc(label)}</span><b class="combo" aria-hidden="true"></b>` });
+  }
+  if (online && ui.leaveAsk && midRound()) {
+    A.tap.clear(); A.drag.clear(); A.seat.clear(); A.cactusAsk = false;
+    A.buttons = [{ id: 'leaveConfirmBtn', label: 'Leave', cls: 'warn', run: leaveNow }, { id: 'leaveCancelBtn', label: 'Stay', cls: '', run: cancelLeave }];
+    A.title = 'Leave the table?'; A.hint = "You'll stay seated as Away and can rejoin with the link; the host can skip your turns.";
+    A.leaveAsk = true;
   }
   if (online) return A;
   A.tap.clear(); A.drag.clear(); A.seat.clear(); A.peekPick = false; A.cactusAsk = false;
@@ -365,16 +373,22 @@ async function invite() {
   if (navigator.share && matchMedia('(pointer: coarse)').matches) { try { await navigator.share({ title: 'Cactus', text: `Join my Cactus table ${code}`, url }); return; } catch (e) { if (e?.name === 'AbortError') return; } }
   try { await navigator.clipboard.writeText(url); toast('Invite link copied. Send it to as many people as you like.'); } catch { toast(url); }
 }
+const midRound = () => !!S && S.you >= 0 && (S.status === 'peek' || S.status === 'play');
+// Mid-round the server keeps your seat (shown as Away), so leaving asks first and says what happens.
 function leave() {
-  const midRound = S && S.you >= 0 && (S.status === 'peek' || S.status === 'play');
-  if (midRound && !ui.leaveAsk) {
+  if (midRound() && !ui.leaveAsk) {
     ui.leaveAsk = true; clearTimeout(ui.leaveTimer);
-    ui.leaveTimer = setTimeout(() => { ui.leaveAsk = false; renderHeader(); }, 3500);
-    return renderHeader();
+    ui.leaveTimer = setTimeout(() => cancelLeave(), 6000);
+    return render();
   }
+  leaveNow();
+}
+function cancelLeave() { ui.leaveAsk = false; clearTimeout(ui.leaveTimer); if (S) render(); }
+function leaveNow() {
   if (S && S.you >= 0 && (S.status === 'lobby' || S.status === 'roundEnd')) send({ type: 'leave' });
-  ui.leaveAsk = false;
-  location.hash = '';
+  else if (midRound()) leftNote = { code, msg: `You left table ${code} mid-round. Your seat is kept as Away: join with the code or open the link to come back.` };
+  ui.leaveAsk = false; clearTimeout(ui.leaveTimer);
+  location.hash = ''; // route() closes the socket, so the others see you as Away at once
 }
 
 document.addEventListener('click', (e) => {
@@ -394,7 +408,7 @@ document.addEventListener('click', (e) => {
   onButton(b);
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { if (ui.reveal) return closeReveal(); if (drag) return cancelDrag(); if (ui.cactusAsk) return cancelCactus(); if (ui.mode) return toggleMatch(); }
+  if (e.key === 'Escape') { if (ui.reveal) return closeReveal(); if (drag) return cancelDrag(); if (ui.leaveAsk) return cancelLeave(); if (ui.cactusAsk) return cancelCactus(); if (ui.mode) return toggleMatch(); }
   if (e.key !== 'Enter' && e.key !== ' ') return;
   const card = e.target instanceof Element && e.target.closest('.card[data-anchor]');
   if (card) { e.preventDefault(); onTapCard(card); }
@@ -619,11 +633,11 @@ function renderHeader() {
 function showLoading() {
   showScreen(h('div', { class: 'loading' }, staticCard('X', 'bob'), h('p', { text: `Finding table ${code}…` })));
 }
-function showEntry(msg = '') {
+function showEntry(msg = '', { code: prefill = '', calm: soft = false } = {}) {
   view = null;
   const name = store.get('cactus-name') || '';
   const nameIn = h('input', { id: 'nameIn', maxlength: 16, placeholder: 'e.g. Sam', autocomplete: 'nickname', autocapitalize: 'words', enterkeyhint: 'go', value: name });
-  const codeIn = h('input', { id: 'codeIn', maxlength: 8, placeholder: 'CODE', 'aria-label': 'Table code', autocomplete: 'off', autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'go' });
+  const codeIn = h('input', { id: 'codeIn', maxlength: 8, placeholder: 'CODE', 'aria-label': 'Table code', autocomplete: 'off', autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'go', value: prefill });
   const getName = () => { const n = nameIn.value.trim().slice(0, 16); if (n) store.set('cactus-name', n); else { nameIn.focus(); toast('Enter your name first.', 'warn'); } return n; };
   const start = () => { if (!getName()) return; creating = true; location.hash = Array.from({ length: 5 }, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 31)]).join(''); };
   const join = () => {
@@ -643,7 +657,7 @@ function showEntry(msg = '') {
         h('div', { class: 'fan', 'aria-hidden': 'true' }, staticCard('KH', '', true), staticCard('AS'), staticCard('*B'), staticCard('X'))),
       h('div', { class: 'panel entry-form' },
         h('h2', { text: 'Pull up a chair' }),
-        msg && h('p', { class: 'err', role: 'alert', text: msg }),
+        msg && h('p', { class: soft ? 'note' : 'err', role: soft ? 'status' : 'alert', text: msg }),
         h('label', { class: 'label', for: 'nameIn', text: 'Your name' }), nameIn,
         h('button', { class: 'btn primary big', id: 'newBtn', type: 'button', onclick: start }, 'Start a new table'),
         h('div', { class: 'or', text: 'or join friends' }),
@@ -867,10 +881,11 @@ function buildTable() {
       if (pTitle.textContent !== L.title && pTitle.textContent && !calm()) prompt.animate([{ opacity: 0.35, transform: 'translateY(3px)' }, { opacity: 1, transform: 'none' }], { duration: 220, easing: EASE });
       setText(pTitle, L.title); setText(pHint, L.hint);
       prompt.hidden = !L.title;
-      tog(dock, 'ask', L.cactusAsk);
+      tog(dock, 'ask', L.cactusAsk || L.leaveAsk);
       tog(dock, 'act', L.tap.size > 0 || L.drag.has('held') || L.buttons.some((b) => !b.disabled && b.cls === 'primary'));
       tog(dock, 'off', L.offline);
-      if (L.cactusAsk && !timer._on) { timer._on = true; timer.replaceChildren(h('i')); } else if (!L.cactusAsk) { timer._on = false; timer.replaceChildren(); }
+      const asking = L.cactusAsk ? 'cactus' : L.leaveAsk ? 'leave' : '';
+      if (asking && timer._on !== asking) { timer._on = asking; timer.replaceChildren(h('i')); } else if (!asking) { timer._on = ''; timer.replaceChildren(); }
       syncButtons(actions, L.buttons);
       side.update();
     },
@@ -992,9 +1007,13 @@ function animate(before, fresh) {
     if (fx.kind === 'ace') toast(fx.who === me ? `${nameOf(fx.by)} played an Ace. You draw a card.` : `${nameOf(fx.by)} made ${nameOf(fx.who)} draw a card.`, fx.who === me ? 'warn' : '');
     if (fx.kind === 'cactusPenalty') toast(`${nameOf(fx.who)} called Cactus without the lowest total and draws a penalty card.`, fx.who === me ? 'warn' : '');
     if (fx.kind === 'cactus') banner('Cactus!', `${fx.who === me ? 'You' : nameOf(fx.who)} called it. One more turn each.`);
-    if (fx.kind === 'match' && fx.who !== me) toast(fx.ok ? `${nameOf(fx.who)} matched a ${pretty(fx.card)}${POWER_NAME[rank(fx.card)] ? ' and gets to use it' : ''}!` : `${nameOf(fx.who)}'s ${pretty(fx.card)} didn't match. Penalty card.`, fx.ok ? 'sage' : '');
+    if (fx.kind === 'match' && fx.who !== me) toast(fx.ok ? `${nameOf(fx.who)} matched ${an(pretty(fx.card))}${POWER_NAME[rank(fx.card)] ? ' and gets to use it' : ''}!` : `${nameOf(fx.who)}'s ${pretty(fx.card)} didn't match. Penalty card.`, fx.ok ? 'sage' : '');
     if (fx.kind === 'match' && fx.who === me && !fx.ok) toast(`No match. Your ${pretty(fx.card)} stays and you take a penalty card.`, 'warn');
-    if (fx.kind === 'match' && fx.who === me && fx.ok && POWER_NAME[rank(fx.card)]) toast(`Matched! Now use your ${POWER_NAME[rank(fx.card)]}.`, 'sage');
+    if (fx.kind === 'match' && fx.who === me && fx.ok && POWER_NAME[rank(fx.card)]) {
+      // The matched power may be queued behind others: say so instead of contradicting the instruction.
+      const line = S.powers || [], at = line.findLastIndex((x) => x.who === me && !x.own), power = POWER_NAME[rank(fx.card)];
+      toast(at > 0 ? `Matched! Your ${power} is ${at === 1 ? 'next' : 'waiting'} in line.` : `Matched! Now use your ${power}.`, 'sage');
+    }
   }
   // Faces that changed without a move: peeks, reveals, round end (staggered so it reads as a reveal).
   let n = 0;

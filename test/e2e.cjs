@@ -637,6 +637,52 @@ scenario('host skips a disconnected player turn', async (t) => {
   eq((await st(a)).discardTop, '5H', 'held card goes to the discard');
 });
 
+scenario('the host leaves mid-round: the next player takes over skipping, dealing and starting', async (t) => {
+  const ps = await setup(t, 3);
+  const [a, b, c] = ps;
+  // P0 (host) has the lowest hand, so they win the round while away.
+  await rig(a, { hands: { 0: ['AS', 'AH', 'AD', 'AC'], 1: ['KS', 'QS', 'JS', '10S'], 2: ['KC', 'QC', 'JC', '10C'] }, discard: ['9H'], next: ['9D', '9C', '9S', '8D', '8C'] });
+  await readyAll(ps);
+  await drawSwap(b, 0);
+  await drawSwap(c, 0);
+  await until(a, () => S.turn === 0 && S.phase === 'draw', null, 3000, "the host's turn");
+  await tap(a, '#leaveBtn');
+  const ask = await a.page.textContent('.dock');
+  assert(/stay seated as Away/.test(ask) && /rejoin with the link/.test(ask) && /skip your turns/.test(ask), `the confirm says what leaving mid-round means: ${ask}`);
+  await tap(a, '#leaveConfirmBtn');
+  await a.page.waitForSelector('#nameIn', { timeout: 3000 });
+  eq(await a.page.inputValue('#codeIn'), ps.code, 'the entry page offers the table code to come back');
+  for (const p of [b, c]) await until(p, () => S.players[0].online === false, null, 2000, 'the host shows as Away at once');
+  await until(b, () => S.hostIdx === 1, null, 3000, 'P1 is the acting host');
+  await until(b, () => /^Skip P0$/.test(document.querySelector('#skipTurnBtn')?.textContent.trim() || ''), null, 3000, 'P1 is offered Skip P0');
+  eq(await count(c, '#skipTurnBtn'), 0, 'only the acting host can skip');
+  await tap(b, '#skipTurnBtn');
+  await until(c, () => S.turn === 1 && S.phase === 'draw', null, 3000, "the skip passes the turn on to P1");
+  await cactus(b);
+  await drawSwap(c, 1);
+  await until(b, () => S.turn === 0, null, 3000, "the away host's last turn");
+  await tap(b, '#skipTurnBtn');
+  for (const p of [b, c]) await until(p, () => S.status === 'roundEnd', null, 4000, 'round end');
+  eq((await st(b)).chooserIdx, 0, 'the away host won');
+  const hint = await c.page.textContent('.prompt');
+  assert(/P0 is away, so P1/.test(hint) && !/P0 won, so they/.test(hint), `a bystander is told who deals instead: ${hint}`);
+  await seesNudge(c, 'Nudge P1', 'the bystander nudges the stand-in dealer');
+  assert(/away, so you can deal/.test(await b.page.textContent('.prompt')), 'the acting host is told to deal');
+  await tap(b, '[data-peek="0"]');
+  await until(b, () => S.peekCount === 0, null, 3000, 'the acting host picks the peek count');
+  await tap(b, '#startBtn');
+  for (const p of [b, c]) await until(p, () => S.status === 'peek' && S.round === 2, null, 4000, 'round 2 dealt');
+  for (const p of [b, c]) await tap(p, '#readyBtn:not([disabled])');
+  await until(b, () => /Start without P0/.test(document.querySelector('#skipTurnBtn')?.textContent || ''), null, 3000, 'the acting host can start without P0');
+  await tap(b, '#skipTurnBtn');
+  for (const p of [b, c]) await until(p, () => S.status === 'play', null, 3000, 'round 2 starts without the away host');
+  const s = await st(c);
+  const up = [a, b, c][s.turn];
+  eq(s.players[s.turn].online, true, 'an online player is up');
+  await drawSwap(up, 0);
+  await until(c, (n) => S.turn !== n, s.turn, 3000, 'play continues');
+});
+
 scenario('host can start without a player who left during the peek phase', async (t) => {
   const [a, b, c] = await setup(t, 3);
   await rig(a, { hands: { 0: H4[0], 1: H4[1], 2: H4[0] }, discard: ['KS'] });
@@ -687,6 +733,13 @@ scenario('matching a Queen reveals a card to the matcher; matching an Ace makes 
   eq(await face(b, 'p:1:3'), 'X', 'P1 does not see the reveal');
   await until(a, () => !S.powers.length && S.turn === 1 && S.phase === 'draw', null, 3000, 'turn order unchanged after the Queen');
   await rig(a, { discard: ['AD'] });
+  assert(/Have an A\?/.test(await a.page.textContent('.prompt')), `"an" before A: ${await a.page.textContent('.prompt')}`);
+  await tap(a, '#matchBtn');
+  assert(/Only an A matches/.test(await a.page.textContent('.prompt')), `"an" before A in match mode: ${await a.page.textContent('.prompt')}`);
+  await tap(a, '#matchBtn');
+  await rig(a, { discard: ['AD', '8S'] });
+  assert(/Have an 8\?/.test(await a.page.textContent('.prompt')), `"an" before 8: ${await a.page.textContent('.prompt')}`);
+  await rig(a, { discard: ['8S', 'AD'] });
   await tap(a, '#matchBtn'); await tap(a, '[data-anchor="p:0:1"].click');
   await until(a, () => S.powers.some(p => !p.own) && S.powers.find(p => !p.own).power === 'A', null, 3000, 'pending Ace');
   await tap(a, '[data-anchor="p:1:0"].click');
@@ -706,6 +759,8 @@ scenario('stacked power cards: a Jack matched onto a Jack being used waits its t
   await tap(a, '[data-anchor="p:0:0"].click');
   await until(a, () => S.powers.length === 2 && S.powers[1].who === 0 && S.discardTop === 'JD', null, 3000, 'P0 matched a Jack onto it and is second in line');
   assert(/next in line/.test(await a.page.textContent('.prompt')), 'P0 is told their Jack is next');
+  await waitToast(a, /^Matched! Your Jack is next in line\.$/);
+  eq((await toasts(a)).filter((x) => /Now use/.test(x)), [], 'no toast telling P0 to use the Jack now');
   eq(await count(a, '[data-anchor^="p:"].card.click'), 0, 'P0 cannot use their Jack yet');
   await wsSend(a, { type: 'jack', a: [0, 1], b: [1, 2] });
   await waitToast(a, /no jack/i);
