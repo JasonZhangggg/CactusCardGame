@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cactus Sounds</title>
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="light">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&display=swap">
+<style>
+:root{
+  --bg:#ffffff; --surface:#f6f7f4; --surface-2:#edf0ea; --line:#e3e7e0; --line-2:#cdd5ca;
+  --text:#1b201d; --dim:#646d67; --faint:#9aa39c;
+  --sage:#7f9c80; --sage-deep:#557857; --sage-tint:#edf2ea; --sage-tint-2:#dbe6d8;
+  --font:"Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --ease:cubic-bezier(.23,1,.32,1);
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+html{background:var(--bg);-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100dvh;background:var(--bg);color:var(--text);font-family:var(--font);font-size:15px;line-height:1.45;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+:focus-visible{outline:2px solid var(--sage-deep);outline-offset:2px}
+.top{height:56px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 16px;border-bottom:1px solid var(--line);max-width:960px;margin:0 auto}
+.brand{display:flex;align-items:baseline;gap:9px;font-weight:700;font-size:20px;letter-spacing:-.025em}
+.brand small{font-weight:500;font-size:14px;color:var(--dim);letter-spacing:0}
+main{max-width:960px;margin:0 auto;padding:20px 16px 48px}
+p.lead{margin:0 0 6px;color:var(--dim);max-width:60ch}
+.state{font-size:12px;font-weight:600;color:var(--dim);display:inline-flex;align-items:center;gap:6px}
+.state::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--line-2)}
+.state.on{color:var(--sage-deep)}
+.state.on::before{background:var(--sage)}
+h2{font-size:11px;font-weight:600;letter-spacing:.11em;text-transform:uppercase;color:var(--dim);margin:28px 0 10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;padding:0 16px;border-radius:11px;border:1px solid var(--line-2);background:var(--bg);font-weight:600;font-size:15px;white-space:nowrap;
+  transition:background-color .15s ease,border-color .15s ease,color .15s ease,transform .12s var(--ease)}
+.btn:active{transform:scale(.97)}
+.btn.on{background:var(--sage-tint);border-color:var(--sage);color:var(--sage-deep)}
+.btn.primary{background:var(--sage);border-color:var(--sage);color:#fff}
+.btn.accent{border-color:var(--sage);color:var(--sage-deep);position:relative}
+.combo{position:absolute;top:-9px;right:-6px;min-width:26px;padding:2px 7px;border-radius:999px;background:var(--sage-deep);color:#fff;font-size:12px;font-weight:700;line-height:1.3;
+  font-variant-numeric:tabular-nums;opacity:0;transform:scale(.6);transition:opacity .25s ease,transform .25s var(--ease);pointer-events:none}
+.combo.on{opacity:1;transform:none}
+.seq{display:flex;flex-wrap:wrap;gap:10px}
+.snd{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--bg);
+  transition:background-color .15s ease,border-color .15s ease,transform .12s var(--ease)}
+.snd b{font-weight:600;font-size:15px}
+.snd span{font-size:13px;color:var(--dim);line-height:1.35}
+.snd:active{transform:scale(.98)}
+.snd.hit{border-color:var(--sage);background:var(--sage-tint)}
+@media (hover:hover) and (pointer:fine){
+  .btn:hover{background:var(--surface);border-color:#b8c2b4}
+  .btn.primary:hover{background:var(--sage-deep);border-color:var(--sage-deep)}
+  .btn.accent:hover,.btn.on:hover{background:var(--sage-tint)}
+  .snd:hover{border-color:var(--line-2);background:var(--surface)}
+}
+@media (prefers-reduced-motion:reduce){.btn,.snd,.combo{transition:none}.btn:active,.snd:active{transform:none}}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">Cactus <small>Sounds</small></div>
+  <button class="btn" id="mute" aria-pressed="false">Sound on</button>
+</header>
+<main>
+  <p class="lead">Every sound in the game, synthesized in the browser. Tap one to hear it, and tell us which to change and how (softer, brighter, shorter, lower).</p>
+  <span class="state" id="state">Tap anywhere to turn sound on</span>
+
+  <h2>Sequences</h2>
+  <div class="seq">
+    <button class="btn primary" id="seqDeal">Play a deal</button>
+    <button class="btn primary" id="seqTurn">Play a whole turn</button>
+    <button class="btn accent" id="combo">Nudge combo <span class="combo" id="comboN"></span></button>
+  </div>
+
+  <div id="groups"></div>
+</main>
+<script src="/sound.js"></script>
+<script>
+const GROUPS = [
+  ['Cards', [
+    ['deal', 'One card landing in front of a player. A deal plays it once per card, staggered.'],
+    ['draw', 'A card slides off the deck into your hand.'],
+    ['flip', 'A card turns face up or face down.'],
+    ['place', 'A card settles into a hand slot or onto the pile.'],
+    ['swap', 'Jack: two cards cross the table and trade places.'],
+    ['peek', 'Queen: you secretly look at one card. Soft, only for you.'],
+    ['ace', 'Ace: a card is pushed across to another player.'],
+    ['pickup', 'You start dragging a card.'],
+    ['drop', 'You let go of a dragged card.'],
+  ]],
+  ['Moments', [
+    ['turn', 'It is now your turn. The one sound meant to be noticed.'],
+    ['match', 'Someone slaps a matching card on the pile.'],
+    ['miss', 'A match attempt was wrong; the card comes back with a penalty.'],
+    ['cactus', 'Someone called Cactus: one more turn each.'],
+    ['win', 'Round over and you had the lowest hand.'],
+    ['lose', 'Round over and someone else won.'],
+  ]],
+  ['People', [
+    ['nudgeSend', 'You press Nudge. Rapid presses climb a scale.'],
+    ['nudged', 'Someone nudged you (knock knock).'],
+    ['join', 'A player sat down at the table.'],
+  ]],
+  ['Interface', [
+    ['tap', 'Any button.'],
+    ['error', 'That move is not allowed.'],
+  ]],
+];
+const $ = (s) => document.querySelector(s);
+
+const groups = $('#groups');
+for (const [title, items] of GROUPS) {
+  const h = document.createElement('h2'); h.textContent = title; groups.append(h);
+  const g = document.createElement('div'); g.className = 'grid'; groups.append(g);
+  for (const [name, when] of items) {
+    const b = document.createElement('button');
+    b.className = 'snd'; b.dataset.sound = name;
+    b.innerHTML = '<b></b><span></span>';
+    b.querySelector('b').textContent = name;
+    b.querySelector('span').textContent = when;
+    b.addEventListener('click', () => { Sfx.play(name); flash(b); });
+    g.append(b);
+  }
+}
+function flash(b) { b.classList.add('hit'); clearTimeout(b._t); b._t = setTimeout(() => b.classList.remove('hit'), 220); }
+
+// The game deals 4 cards to each player, 45 ms apart, each landing ~0.42 s into its flight.
+$('#seqDeal').addEventListener('click', () => {
+  for (let n = 0; n < 16; n++) Sfx.play('deal', { delay: 0.42 + n * 0.045 });
+});
+$('#seqTurn').addEventListener('click', () => {
+  const steps = [['turn', 0], ['tap', 1.0], ['draw', 1.1], ['flip', 1.45], ['pickup', 2.1], ['drop', 2.7], ['place', 2.72], ['place', 3.0],
+    ['peek', 3.6], ['nudged', 4.6], ['match', 5.5], ['miss', 6.6], ['cactus', 7.6]];
+  for (const [name, at] of steps) Sfx.play(name, { delay: at });
+});
+
+let combo = 0, comboAt = 0, comboTimer = 0;
+$('#combo').addEventListener('click', () => {
+  const now = Date.now();
+  combo = now - comboAt < 1000 ? combo + 1 : 1;
+  comboAt = now;
+  Sfx.play('nudgeSend', { step: Math.min(combo - 1, 8) });
+  const n = $('#comboN');
+  n.textContent = combo > 1 ? '×' + combo : '';
+  n.classList.toggle('on', combo > 1);
+  clearTimeout(comboTimer);
+  comboTimer = setTimeout(() => { combo = 0; n.classList.remove('on'); }, 1100);
+});
+
+const muteBtn = $('#mute');
+function showMute() {
+  muteBtn.textContent = Sfx.muted ? 'Sound off' : 'Sound on';
+  muteBtn.setAttribute('aria-pressed', String(Sfx.muted));
+  muteBtn.classList.toggle('on', !Sfx.muted);
+}
+muteBtn.addEventListener('click', () => { Sfx.toggle(); showMute(); });
+window.addEventListener('sfx:mute', showMute);
+showMute();
+
+function showState() {
+  const s = Sfx.state, el = $('#state');
+  el.textContent = s === 'running' ? 'Sound ready' : s === 'unsupported' ? 'This browser has no Web Audio' : 'Tap anywhere to turn sound on';
+  el.classList.toggle('on', s === 'running');
+}
+for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, () => setTimeout(showState, 60));
+setInterval(showState, 1000);
+</script>
+</body>
+</html>
