@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // End-to-end suite for Cactus. Plays real games in real (headless Chromium) browsers.
 //
-//   cd /home/user/cactus-cf && npx wrangler dev --port 8790 --var TEST_HOOKS:1 &
+//   npx wrangler dev --port 8790 --var TEST_HOOKS:1 &    (from the repository root)
 //   node test/e2e.cjs [baseUrl]            (default http://localhost:8790/)
 //   node test/e2e.cjs [baseUrl] --only=queen,ace   (run scenarios whose name contains a filter)
 //
@@ -928,6 +928,23 @@ scenario('Queen reveal: big card for the peeker only, dismissed by a tap', async
   await b.page.locator('.reveal-panel').click();
   await until(b, () => !document.querySelector('.reveal'), null, 1000, 'reveal dismissed by a tap');
   await until(b, () => document.querySelector('[data-anchor="p:0:2"]').dataset.face === 'X', null, 1000, 'card face-down again');
+});
+
+scenario('a Queen peek makes nobody send a nudge; the peeked card wiggles for the others', async (t) => {
+  const ps = await setup(t, 3);
+  const [a, b, c] = ps;
+  await rig(a, { hands: { 0: ['5D', '6D', '7D', '8D'], 1: ['QC', '2C', '3C', '4C'], 2: H4[2] }, discard: ['10H'], next: ['9H'] });
+  await readyAll(ps);
+  for (const p of ps) await p.page.evaluate(() => { const real = ws.send.bind(ws); window.__sent = []; ws.send = (m) => { window.__sent.push(JSON.parse(m).type); real(m); }; });
+  await drawSwap(b, 0);
+  await until(b, () => S.phase === 'power' && S.power === 'Q', null, 3000, 'queen power');
+  await tap(b, '[data-anchor="p:0:2"].click');
+  for (const p of [a, c]) await until(p, () => [...document.querySelector('[data-anchor="p:0:2"]').getAnimations()].some((x) => x.constructor === Animation), null, 2000, 'the peeked card wiggles');
+  await sleep(1200);
+  for (const p of ps) {
+    eq((await p.page.evaluate(() => window.__sent)).filter((x) => x === 'nudge'), [], `[${p.label}] sent no nudge`);
+    eq((await toasts(p)).filter((x) => /nudge/i.test(x)), [], `[${p.label}] no nudge toast or nudge error`);
+  }
 });
 
 scenario('a dropped connection shows Reconnecting and disables controls until it is back', async (t) => {

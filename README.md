@@ -38,6 +38,12 @@ node test/e2e.cjs
 
 Run a subset with `--only=jack,queen`. Never set `TEST_HOOKS` in production.
 
+The browser client is one classic script, so a second `function` with the same name silently replaces the first. This check fails on any duplicate top-level declaration (it parses the client as a module, where that is a syntax error):
+
+```bash
+npm run lint:client
+```
+
 ## Deploy
 
 ```bash

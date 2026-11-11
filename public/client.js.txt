@@ -261,7 +261,7 @@ function finish(A) {
   const others = waiting.filter((i) => i !== me);
   if (me >= 0 && others.length && !waiting.includes(me)) {
     const label = others.length === 1 ? `Nudge ${S.players[others[0]].name}` : `Nudge ${others.length} players`;
-    A.buttons.push({ id: 'nudgeBtn', label, cls: 'nudge', run: nudge,
+    A.buttons.push({ id: 'nudgeBtn', label, cls: 'nudge', run: sendNudge,
       html: `<svg class="poke" viewBox="0 0 32 32" aria-hidden="true"><path d="${CACTUS_PATH}" fill="currentColor"/></svg><span>${esc(label)}</span><b class="combo" aria-hidden="true"></b>` });
   }
   if (online) return A;
@@ -955,7 +955,7 @@ function slapBack(card, home, pile, start) {
   const wobble = setTimeout(() => pile.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-5px)' }, { transform: 'translateX(5px)' }, { transform: 'translateX(0)' }], { duration: 240 }), 540);
   a.onfinish = a.oncancel = () => { clearTimeout(wobble); el.remove(); home.style.visibility = ''; flip(home); };
 }
-function nudge(el) {
+function wiggle(el) {
   if (!el || calm()) return;
   el.animate([{ transform: 'none' }, { transform: 'translateY(-8px) rotate(-3deg)', offset: 0.3 }, { transform: 'translateY(-8px) rotate(3deg)', offset: 0.7 }, { transform: 'none' }], { duration: 1000, easing: 'ease-in-out' });
 }
@@ -982,7 +982,7 @@ function animate(before, fresh) {
       fly(el, before[mv.from], (fx.kind === 'move' && !isExchange(fx.moves) ? n * 120 : 0) + (miss ? 1500 : 0));
       if (mv.to === 'held' && mv.from === 'deck' && el.dataset.face !== 'X') turnOver(el, 420);
     });
-    if (fx.kind === 'peek' && fx.by !== me) nudge(q(`p:${fx.pi}:${fx.si}`));
+    if (fx.kind === 'peek' && fx.by !== me) wiggle(q(`p:${fx.pi}:${fx.si}`));
     if (fx.kind === 'match') {
       const slot = `p:${fx.who}:${fx.si}`;
       moved.add(slot); moved.add('discard');
@@ -1010,7 +1010,7 @@ function animate(before, fresh) {
 
 /* ---------- nudge ---------- */
 // Every click sends and answers at once. Quick clicks build a combo that makes each poke a little bigger.
-function nudge(el) {
+function sendNudge(el) {
   if (!online || !send({ type: 'nudge' })) return;
   const now = Date.now();
   ui.combo = now - ui.comboAt < 1000 ? ui.combo + 1 : 1;
