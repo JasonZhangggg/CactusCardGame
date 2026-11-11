@@ -62,11 +62,16 @@ h1,h2,h3,p{margin:0}
 .btn.quiet{border-color:transparent;color:var(--dim)}
 .btn.warn{color:var(--warn);border-color:currentColor}
 .btn.big{min-height:48px;font-size:16px}
-.btn.sent{opacity:.6;cursor:progress}
+.btn.nudge{position:relative;color:var(--sage-deep);border-color:var(--sage);gap:7px}
+.btn.nudge .poke{width:18px;height:18px;flex:none;transform-origin:30% 90%}
+.btn.nudge .combo{position:absolute;top:-9px;right:-6px;min-width:26px;padding:2px 7px;border-radius:999px;background:var(--sage-deep);color:#fff;font-size:12px;font-weight:700;line-height:1.3;
+  font-variant-numeric:tabular-nums;opacity:0;transform:scale(.6);transition:opacity .25s ease,transform .25s var(--ease);pointer-events:none}
+.btn.nudge .combo.on{opacity:1;transform:none}
+.btn.sent{opacity:.6;cursor:progress;transform:scale(.98)}
 @media (hover:hover) and (pointer:fine){
   .btn:hover:not(:disabled){background:var(--surface);border-color:#b8c2b4}
   .btn.primary:hover:not(:disabled){background:var(--sage-deep);border-color:var(--sage-deep)}
-  .btn.accent:hover:not(:disabled),.btn.on:hover:not(:disabled){background:var(--sage-tint)}
+  .btn.accent:hover:not(:disabled),.btn.on:hover:not(:disabled),.btn.nudge:hover:not(:disabled){background:var(--sage-tint)}
   .btn.quiet:hover:not(:disabled){border-color:var(--line);background:var(--bg);color:var(--text)}
 }
 input{font:inherit;font-size:16px;color:var(--text);background:var(--bg);border:1px solid var(--line-2);border-radius:11px;padding:0 14px;height:48px;min-width:0;width:100%;transition:border-color .15s ease}
@@ -119,7 +124,7 @@ input:focus{outline:none;border-color:var(--sage-deep)}
 .card.drag,.pile-col.drag{cursor:grab;touch-action:none}
 .card.click{cursor:pointer;outline:2px solid var(--sage);outline-offset:2px;animation:pulse 1.6s var(--ease-io) infinite}
 @keyframes pulse{50%{outline-offset:5px;outline-color:rgba(127,156,128,.3)}}
-.card.press{transform:scale(.96)}
+.card.press{transform:scale(.95);transition-duration:.08s}
 .card.sel{animation:none;outline:3px solid var(--sage-deep);outline-offset:3px;transform:translateY(-5px)}
 .card.sent{animation:none;outline:2px solid var(--sage-deep);outline-offset:2px;opacity:.7;transform:translateY(-3px);cursor:progress}
 .card.locked{opacity:.75}
@@ -135,7 +140,9 @@ body.busy .card.click{animation:none}
 .flying{z-index:60}
 #layer{position:fixed;inset:0;pointer-events:none;z-index:85}
 @media (hover:hover) and (pointer:fine){
-  .card.click:hover{animation:none;outline-color:var(--sage-deep);transform:translateY(-3px)}
+  .card.click:hover{animation:none;outline-color:var(--sage-deep);transform:translateY(-4px)}
+  .card.drag:hover{transform:translateY(-3px)}
+  .card.click.press,.card.drag.press{transform:translateY(-1px) scale(.96)}
   .card.drag:active{cursor:grabbing}
 }
 
@@ -249,12 +256,14 @@ details.rules b{color:var(--text);font-weight:600}
 .prompt .hint{color:var(--dim);font-size:13.5px;line-height:1.4}
 .actions{display:flex;flex-wrap:wrap;gap:8px}
 .actions:empty{display:none}
+.actions .btn{animation:pop .24s var(--ease) both}
+@keyframes pop{from{opacity:0;transform:scale(.96)}}
 .actions.mid{justify-content:center}
 .ask-timer{position:absolute;left:0;right:0;bottom:0;height:3px}
 .ask-timer i{position:absolute;inset:0;background:var(--sage-deep);transform-origin:left;animation:drain 6s linear forwards}
 @keyframes drain{to{transform:scaleX(0)}}
 
-.results{display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:16px;background:var(--bg);border:1px solid var(--line);width:min(100%,520px);align-self:center}
+.results{animation:rise .4s var(--ease) both;display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:16px;background:var(--bg);border:1px solid var(--line);width:min(100%,520px);align-self:center}
 .results h2{font-weight:600;font-size:22px;letter-spacing:-.02em;text-align:center;text-wrap:balance}
 .rows{display:flex;flex-direction:column;gap:6px}
 .rrow{display:grid;grid-template-columns:18px auto minmax(0,1fr) auto auto;gap:10px;align-items:center;padding:8px 12px;border-radius:11px;border:1px solid var(--line);font-variant-numeric:tabular-nums;animation:rise .35s var(--ease) both;animation-delay:calc(var(--i,0) * 70ms + 200ms)}
@@ -390,8 +399,12 @@ body.offline .play .card{filter:grayscale(.5)}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
-  .reveal,.toast,.banner div{animation-duration:.2s!important}
+  .reveal{animation-duration:.2s!important}
+  .toast{animation-name:fade!important;animation-duration:.2s!important}
+  .toast.out{animation-name:fadeOut!important}
+  .banner div{animation-name:bannerFade!important;animation-duration:1.8s!important}
 }
+@keyframes bannerFade{0%{opacity:0}12%,82%{opacity:1}100%{opacity:0}}
 </style>
 </head>
 <body>

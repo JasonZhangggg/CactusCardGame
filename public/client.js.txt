@@ -14,7 +14,15 @@ const POWER_NAME = { J: 'Jack', Q: 'Queen', A: 'Ace' };
 const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
 const motionPref = matchMedia('(prefers-reduced-motion: reduce)');
 const calm = () => motionPref.matches;
-const EASE = 'cubic-bezier(.23,1,.32,1)', EASE_IO = 'cubic-bezier(.65,0,.35,1)';
+const EASE = 'cubic-bezier(.23,1,.32,1)';
+// A damped spring (about 5% overshoot) sampled into linear(); older browsers get a strong ease-out instead.
+const SPRING = (() => {
+  try { if (!CSS.supports('transition-timing-function', 'linear(0, 1)')) return EASE; } catch { return EASE; }
+  const z = 0.7, w0 = 5.4 / z, wd = w0 * Math.sqrt(1 - z * z), pts = [];
+  for (let i = 0; i <= 40; i++) { const t = i / 40; pts.push((1 - Math.exp(-z * w0 * t) * (Math.cos(wd * t) + ((z * w0) / wd) * Math.sin(wd * t))).toFixed(4)); }
+  pts[40] = '1';
+  return `linear(${pts.join(',')})`;
+})();
 const $ = (s, r = document) => r.querySelector(s);
 const q = (anchor) => document.querySelector(`[data-anchor="${anchor}"]`);
 const names = (ps) => ps.map((p) => p.name).join(', ');
@@ -32,7 +40,8 @@ let landing = null;      // where a dropped card visually landed, for the next a
 let view = null;         // the current screen: { kind, root, update }
 let side = null;         // scoreboard, log and rules; persists across screens
 let lastFx = null, wasMyTurn = false, suppressClick = false;
-const ui = { mode: null, sel: [], flash: {}, cactusAsk: false, cactusTimer: 0, leaveAsk: false, leaveTimer: 0, reveal: null };
+const ui = { mode: null, sel: [], flash: {}, cactusAsk: false, cactusTimer: 0, leaveAsk: false, leaveTimer: 0, reveal: null, combo: 0, comboAt: 0, comboTimer: 0, buzzAt: 0, nudged: {}, titleFlash: 0 };
+const CACTUS_PATH = 'M14 27V8a2 2 0 0 1 4 0v19z M14 19h-4a2.5 2.5 0 0 1-2.5-2.5V12a1.5 1.5 0 0 1 3 0v4H14z M18 15h3.5v-4a1.5 1.5 0 0 1 3 0v4.5A2.5 2.5 0 0 1 22 18h-4z';
 
 /* ---------- tiny DOM kit ---------- */
 function h(tag, props = {}, ...kids) {
@@ -113,6 +122,7 @@ function onMessage(m) {
   } else if (m.type === 'missing') { S = null; view = null; renderHeader(); showEntry(`There's no table called ${code}. Check the code, or start a new table.`); }
   else if (m.type === 'error') { clearPending(false); toast(m.msg, 'warn'); if (S) render(); }
   else if (m.type === 'reveal') showReveal(m);
+  else if (m.type === 'nudge') onNudge(m);
 }
 
 /* ---------- what can I do right now ---------- */
@@ -235,7 +245,7 @@ function legal() {
   if (A.cactusOk && ui.cactusAsk) {
     A.cactusAsk = true;
     btn('cactusConfirmBtn', 'Yes, call Cactus', { cls: 'primary', msg: { type: 'cactus' } });
-    btn('cactusCancelBtn', 'Not yet', { run: cancelCactus });
+    btn('cactusCancelBtn', 'Not yet', { run: () => cancelCactus() });
     say('Call Cactus now?', 'Everyone else gets one last turn, then hands are scored. If anyone beats your total, you draw a penalty card.');
   } else if (A.cactusOk) btn('cactusBtn', 'Call Cactus', { cls: 'accent', run: askCactus });
   if (canMatch && !A.cactusAsk) btn('matchBtn', ui.mode === 'match' ? 'Cancel match' : 'Match a card', { cls: ui.mode === 'match' ? 'on' : '', run: toggleMatch });
@@ -246,6 +256,14 @@ function legal() {
   return finish(A);
 }
 function finish(A) {
+  // Nudge whoever the table is waiting on, unless that includes you.
+  const me = S.you, waiting = (S.waiting || []).filter((i) => S.players[i]);
+  const others = waiting.filter((i) => i !== me);
+  if (me >= 0 && others.length && !waiting.includes(me)) {
+    const label = others.length === 1 ? `Nudge ${S.players[others[0]].name}` : `Nudge ${others.length} players`;
+    A.buttons.push({ id: 'nudgeBtn', label, cls: 'nudge', run: nudge,
+      html: `<svg class="poke" viewBox="0 0 32 32" aria-hidden="true"><path d="${CACTUS_PATH}" fill="currentColor"/></svg><span>${esc(label)}</span><b class="combo" aria-hidden="true"></b>` });
+  }
   if (online) return A;
   A.tap.clear(); A.drag.clear(); A.seat.clear(); A.peekPick = false; A.cactusAsk = false;
   A.buttons.forEach((b) => (b.disabled = true));
@@ -322,7 +340,7 @@ function onTapSeat(pi, el) {
 function onButton(el) {
   const b = L?.buttons.find((x) => x.id === el.id);
   if (!b || b.disabled) return;
-  if (b.run) return b.run();
+  if (b.run) return b.run(el);
   if (pending) return;
   if (b.clearSel) ui.sel = [];
   if (fire('#' + b.id, b.msg, el)) render();
@@ -401,10 +419,15 @@ document.addEventListener('pointermove', (e) => {
   if (!drag || e.pointerId !== drag.id) return;
   const dx = e.clientX - drag.x0, dy = e.clientY - drag.y0;
   if (!drag.on) { if (Math.hypot(dx, dy) < 7) return; startDrag(); }
-  const tilt = Math.max(-6, Math.min(6, dx / 30));
-  drag.ghost.style.transform = `translate(${dx}px,${dy}px) rotate(${tilt}deg) scale(1.06)`;
-  drag.over = pickTarget(e.clientX, e.clientY);
-  paintDrag();
+  // Tilt follows horizontal velocity, smoothed, so a flick leans the card and a pause straightens it.
+  const now = e.timeStamp, dt = Math.max(1, now - (drag.t || now - 16));
+  const v = (e.clientX - (drag.lx ?? e.clientX)) / dt;
+  drag.tilt = (drag.tilt || 0) * 0.75 + Math.max(-9, Math.min(9, v * 9)) * 0.25;
+  drag.t = now; drag.lx = e.clientX;
+  drag.tf = `translate(${dx}px,${dy}px) rotate(${drag.tilt.toFixed(2)}deg) scale(1.06)`;
+  drag.ghost.style.transform = drag.tf;
+  const over = pickTarget(e.clientX, e.clientY);
+  if (over !== drag.over) { drag.over = over; paintDrag(); }
 }, { passive: true });
 const unpress = () => { pressed?.classList.remove('press'); pressed = null; };
 document.addEventListener('pointerup', (e) => { unpress(); if (drag && e.pointerId === drag.id) drop(); });
@@ -444,8 +467,9 @@ function drop() {
   if (t && target && !pending && online) {
     const tr = target.getBoundingClientRect(), r0 = d.r0;
     const dx = tr.left + tr.width / 2 - (r0.left + r0.width / 2), dy = tr.top + tr.height / 2 - (r0.top + r0.height / 2);
-    d.ghost.style.transition = `transform 160ms ${EASE}`;
-    d.ghost.style.transform = `translate(${dx}px,${dy}px) scale(${tr.width / r0.width})`;
+    const to = `translate(${dx}px,${dy}px) scale(${tr.width / r0.width})`;
+    if (!calm()) d.ghost.animate([{ transform: d.tf || 'none' }, { transform: to }], { duration: 300, easing: SPRING });
+    d.ghost.style.transform = to;
     d.ghost.classList.add('sent');
     if (fire(`drag:${d.a}>${d.over}`, t.msg, d.el, d.ghost)) { d.el.classList.add('lifted'); return render(); }
   }
@@ -456,9 +480,10 @@ function snapBack(ghost, el) {
   if (!ghost) return;
   if (calm()) { ghost.remove(); el?.classList.remove('lifted'); return; }
   ghost.classList.remove('sent');
-  ghost.style.transition = `transform 220ms ${EASE}`;
+  const from = getComputedStyle(ghost).transform;
   ghost.style.transform = 'none';
-  setTimeout(() => { ghost.remove(); if (!pending || pending.el !== el) el?.classList.remove('lifted'); }, 230);
+  const a = ghost.animate([{ transform: from === 'none' ? 'none' : from }, { transform: 'none' }], { duration: 340, easing: SPRING });
+  a.onfinish = a.oncancel = () => { ghost.remove(); if (!pending || pending.el !== el) el?.classList.remove('lifted'); };
 }
 function cancelDrag(why) {
   if (!drag) return;
@@ -489,12 +514,23 @@ function paintDrag() {
 }
 
 /* ---------- feedback ---------- */
-function toast(text, kind = '') {
+// A toast with a key updates in place (and stays a little longer) instead of stacking up.
+const keyedToasts = new Map();
+function toast(text, kind = '', key = null) {
+  const live = key && keyedToasts.get(key);
+  if (live && live.el.isConnected) {
+    live.el.textContent = text;
+    clearTimeout(live.timer); live.timer = setTimeout(live.drop, 3200);
+    if (!calm()) { live.anim?.cancel(); live.anim = live.el.animate([{ transform: 'scale(1.05)' }, { transform: 'none' }], { duration: 220, easing: SPRING }); }
+    return;
+  }
   const box = $('#toasts');
   const el = h('div', { class: 'toast ' + kind, role: 'status', text });
   box.append(el);
   while (box.children.length > 3) box.firstChild.remove();
-  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 260); }, 3200);
+  const t = { el, drop: () => { if (key && keyedToasts.get(key) === t) keyedToasts.delete(key); el.classList.add('out'); setTimeout(() => el.remove(), 260); } };
+  t.timer = setTimeout(t.drop, 3200);
+  if (key) keyedToasts.set(key, t);
 }
 function banner(big, small) {
   const el = h('div', { class: 'banner', 'aria-hidden': 'true' }, h('div', {}, h('b', { text: big }), small && h('small', { text: small })));
@@ -558,6 +594,12 @@ function syncHand(box, pi) {
 const avatar = (i, name, cls = '') => `<span class="av ${cls}" aria-hidden="true">${esc((name || '?').trim().charAt(0).toUpperCase() || '?')}</span>`;
 
 /* ---------- screens ---------- */
+// Screens rise in rather than swapping instantly. The animation leaves no transform behind.
+function showScreen(root) {
+  const app = $('#app'), had = app.firstChild;
+  app.replaceChildren(root);
+  if (had && !calm()) root.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'none' }], { duration: 320, easing: EASE });
+}
 function renderHeader() {
   const box = $('#hdr');
   if (!code || !S) { box.replaceChildren(); box._code = null; return; }
@@ -575,7 +617,7 @@ function renderHeader() {
   tog(lb, 'warn', ui.leaveAsk);
 }
 function showLoading() {
-  $('#app').replaceChildren(h('div', { class: 'loading' }, staticCard('X', 'bob'), h('p', { text: `Finding table ${code}…` })));
+  showScreen(h('div', { class: 'loading' }, staticCard('X', 'bob'), h('p', { text: `Finding table ${code}…` })));
 }
 function showEntry(msg = '') {
   view = null;
@@ -592,7 +634,7 @@ function showEntry(msg = '') {
   };
   nameIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') (codeIn.value.trim() ? join : start)(); });
   codeIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') join(); });
-  $('#app').replaceChildren(h('div', { class: 'entry' },
+  showScreen(h('div', { class: 'entry' },
     h('section', { class: 'hero' },
       h('div', { class: 'hero-copy' },
         h('p', { class: 'eyebrow', text: 'A memory card game for 2 or more' }),
@@ -650,7 +692,7 @@ function peekPicker() {
 function syncButtons(box, buttons) {
   syncList(box, buttons.map((b) => b.id), (id) => h('button', { id, type: 'button', class: 'btn' }), (el, id) => {
     const b = buttons.find((x) => x.id === id);
-    setText(el, b.label);
+    if (b.html) { setHTML(el, b.html); el.setAttribute('aria-label', b.label); } else setText(el, b.label);
     el.className = `btn ${b.cls || ''}`;
     el.disabled = !!b.disabled;
     tog(el, 'sent', pending && pending.el === el);
@@ -675,7 +717,8 @@ function buildLobby() {
       const me = S.you, seated = me >= 0;
       setText(heading, seated ? (S.players.length < 2 ? 'Waiting for friends' : 'Everyone here?') : S.status === 'lobby' || S.status === 'roundEnd' ? 'Take a seat' : 'Round in progress');
       setText(sub, seated ? 'Send friends the invite link, or have them open this site and enter the code.' : `${plural(S.players.length, 'player')} at this table.`);
-      syncList(seats, S.players.map((_, i) => i), () => h('div', { class: 'spot' }), (el, i) => {
+      syncList(seats, S.players.map((_, i) => i), (i) => h('div', { class: 'spot', 'data-who': i }), (el, i) => {
+        el.dataset.who = i;
         const p = S.players[i];
         setHTML(el, `${avatar(i, p.name, 'lg')}<span class="nm">${esc(p.name)}</span>${i === me ? '<span class="tag">You</span>' : ''}${i === S.hostIdx ? '<span class="tag sage">Host</span>' : ''}${!p.online ? '<span class="tag off">Away</span>' : ''}`);
       });
@@ -716,7 +759,7 @@ function buildTable() {
 
   function seatEl(pi) {
     const plate = h('div', { class: 'plate', 'data-seat': pi }), hand = h('div', { class: 'hand' }), score = h('div', { class: 'score' });
-    const el = h('div', { class: 'seat' }, plate, hand, score);
+    const el = h('div', { class: 'seat', 'data-who': pi }, plate, hand, score);
     el._parts = { plate, hand, score };
     return el;
   }
@@ -761,6 +804,7 @@ function buildTable() {
       opps.dataset.n = others.length;
       syncList(opps, others, seatEl, (el, pi) => {
         const { plate, hand, score } = el._parts;
+        el.dataset.who = pi;
         plate.dataset.seat = pi;
         tog(el, 'turn', playing && S.turn === pi);
         tog(el, 'away', !S.players[pi].online);
@@ -779,7 +823,7 @@ function buildTable() {
       paintCard(disc, S.discardTop); markCard(disc);
       setText(deckLabel, L.tap.has('deck') ? 'Tap to draw' : `Deck · ${S.deckCount}`);
       tog(deckLabel, 'go', L.tap.has('deck'));
-      setText(discLabel, L.tap.has('discard') ? 'Tap to take' : drag?.on && drag.targets.has('discard') ? 'Drop to match' : 'Discard');
+      setText(discLabel, L.tap.has('discard') ? 'Tap to take' : 'Discard');
       tog(discLabel, 'go', L.tap.has('discard'));
       const holding = playing && !!S.drawn;
       heldCol.hidden = !holding;
@@ -814,11 +858,13 @@ function buildTable() {
         const sc = ended && S.last ? S.last.scores[me] : undefined;
         setHTML(myPlate, plateHtml(me, sc !== undefined ? `<span class="tag ${S.last.winners.includes(me) ? 'sage' : ''}">${sc} pts</span>` : ''));
         tog(mine, 'turn', myTurn);
+        mine.dataset.who = me;
         myHand.hidden = !P.hand.length; emptyNote.hidden = !!P.hand.length;
         syncHand(myHand, me);
       }
 
       // instruction and actions
+      if (pTitle.textContent !== L.title && pTitle.textContent && !calm()) prompt.animate([{ opacity: 0.35, transform: 'translateY(3px)' }, { opacity: 1, transform: 'none' }], { duration: 220, easing: EASE });
       setText(pTitle, L.title); setText(pHint, L.hint);
       prompt.hidden = !L.title;
       tog(dock, 'ask', L.cactusAsk);
@@ -840,11 +886,11 @@ function render() {
   const kind = S.status === 'lobby' || (S.you < 0 && S.status === 'roundEnd') ? 'lobby' : 'table';
   if (!side) side = buildSide();
   let fresh = false;
-  if (!view || view.kind !== kind) { view = kind === 'lobby' ? buildLobby() : buildTable(); $('#app').replaceChildren(view.root); fresh = true; }
+  if (!view || view.kind !== kind) { view = kind === 'lobby' ? buildLobby() : buildTable(); showScreen(view.root); fresh = true; }
   const before = fresh ? {} : capture();
   view.update();
   const myTurn = S.status === 'play' && S.turn === S.you;
-  document.title = myTurn ? 'Your turn · Cactus' : S.status === 'peek' && S.you >= 0 && !S.players[S.you].ready ? 'Peek · Cactus' : 'Cactus';
+  if (!ui.titleFlash) document.title = myTurn ? 'Your turn · Cactus' : S.status === 'peek' && S.you >= 0 && !S.players[S.you].ready ? 'Peek · Cactus' : 'Cactus';
   if (kind === 'table') animate(before, fresh);
   else lastFx = S.fx ? S.fx.n : 0;
   if (landing) { landing.ghost.remove(); landing = null; }
@@ -868,7 +914,7 @@ function fly(el, src, delay = 0, dur = 420) {
   const dx = src.left - r.left, dy = src.top - r.top, s = src.width / r.width;
   if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
   el.classList.add('flying');
-  const a = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s}) rotate(-3deg)` }, { transform: 'none' }], { duration: dur, delay, easing: EASE_IO, fill: 'backwards' });
+  const a = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s}) rotate(-4deg)` }, { transform: 'none' }], { duration: dur, delay, easing: SPRING, fill: 'backwards' });
   a.onfinish = a.oncancel = () => el.classList.remove('flying');
 }
 function flip(el, delay = 0) {
@@ -913,6 +959,7 @@ function nudge(el) {
   if (!el || calm()) return;
   el.animate([{ transform: 'none' }, { transform: 'translateY(-8px) rotate(-3deg)', offset: 0.3 }, { transform: 'translateY(-8px) rotate(3deg)', offset: 0.7 }, { transform: 'none' }], { duration: 1000, easing: 'ease-in-out' });
 }
+const isExchange = (ms) => ms.length === 2 && ms[0].from === ms[1].to && ms[0].to === ms[1].from;
 function animate(before, fresh) {
   const fx = S.fx, me = S.you, moved = new Set();
   const nameOf = (i) => S.players[i]?.name || 'Someone';
@@ -931,7 +978,8 @@ function animate(before, fresh) {
       const el = q(mv.to);
       if (!el) return;
       moved.add(mv.to);
-      fly(el, before[mv.from], n * 120 + (miss ? 1500 : 0));
+      // A Jack is an exchange, so both cards travel at once and cross; a swap lands the drawn card first.
+      fly(el, before[mv.from], (fx.kind === 'move' && !isExchange(fx.moves) ? n * 120 : 0) + (miss ? 1500 : 0));
       if (mv.to === 'held' && mv.from === 'deck' && el.dataset.face !== 'X') turnOver(el, 420);
     });
     if (fx.kind === 'peek' && fx.by !== me) nudge(q(`p:${fx.pi}:${fx.si}`));
@@ -958,6 +1006,77 @@ function animate(before, fresh) {
   }
   const myTurn = S.status === 'play' && S.turn === me;
   if (myTurn && !wasMyTurn && !calm()) $('.turnbar')?.animate([{ transform: 'scale(.97)', opacity: 0.6 }, { transform: 'none', opacity: 1 }], { duration: 320, easing: EASE });
+}
+
+/* ---------- nudge ---------- */
+// Every click sends and answers at once. Quick clicks build a combo that makes each poke a little bigger.
+function nudge(el) {
+  if (!online || !send({ type: 'nudge' })) return;
+  const now = Date.now();
+  ui.combo = now - ui.comboAt < 1000 ? ui.combo + 1 : 1;
+  ui.comboAt = now;
+  const k = Math.min(ui.combo, 10) / 10; // 0.1 .. 1
+  buzz(8);
+  el = el && el.isConnected ? el : $('#nudgeBtn');
+  if (!el) return;
+  const badge = el.querySelector('.combo');
+  clearTimeout(ui.comboTimer);
+  ui.comboTimer = setTimeout(() => { ui.combo = 0; const b = $('#nudgeBtn .combo'); if (b) b.classList.remove('on'); }, 1100);
+  if (badge) {
+    badge.textContent = ui.combo > 1 ? `×${ui.combo}` : '';
+    tog(badge, 'on', ui.combo > 1);
+    if (ui.combo > 1 && !calm()) { badge._a?.cancel(); badge._a = badge.animate([{ transform: `scale(${1.25 + 0.35 * k}) rotate(${ui.combo % 2 ? -8 : 8}deg)` }, { transform: 'none' }], { duration: 300, easing: SPRING }); }
+  }
+  if (calm()) return;
+  // Retarget: start the new press from wherever the last one had got to, never queue behind it.
+  const from = getComputedStyle(el).transform;
+  el._a?.cancel();
+  const r = 2 + 4 * k, sc = 1.03 + 0.05 * k;
+  el._a = el.animate([{ transform: from === 'none' ? 'none' : from }, { transform: 'scale(.9)', offset: 0.12 }, { transform: `scale(${sc}) rotate(${-r}deg)`, offset: 0.42 }, { transform: `scale(1) rotate(${r * 0.5}deg)`, offset: 0.7 }, { transform: 'none' }], { duration: 420, easing: 'ease-out' });
+  const poke = el.querySelector('.poke');
+  if (poke) { poke._a?.cancel(); poke._a = poke.animate([{ transform: 'none' }, { transform: `translateX(${5 + 5 * k}px) rotate(${16 + 18 * k}deg)`, offset: 0.3 }, { transform: 'translateX(-1px) rotate(-6deg)', offset: 0.6 }, { transform: 'none' }], { duration: 440, easing: 'ease-out' }); }
+}
+function buzz(pattern) {
+  const now = Date.now();
+  if (now - ui.buzzAt < 280) return; // a few per second at most, however fast the nudges come
+  ui.buzzAt = now;
+  try { navigator.vibrate?.(pattern); } catch {}
+}
+const whoEl = (i) => document.querySelector(`[data-who="${i}"]`);
+// One running animation per element: each impulse replaces the last one, a little stronger while they keep coming.
+function impulse(el, frames, duration) {
+  if (!el || calm()) return;
+  const now = Date.now();
+  el._n = now - (el._at || 0) < 900 ? Math.min((el._n || 1) + 1, 6) : 1;
+  el._at = now;
+  el._shake?.cancel();
+  el._shake = el.animate(frames(1 + (el._n - 1) * 0.18), { duration, easing: 'ease-out' });
+}
+// Incoming {type:'nudge', from, to:[...]}: the nudged player can't miss it; everyone sees who poked whom.
+function onNudge(m) {
+  if (!S) return;
+  const me = S.you, to = Array.isArray(m.to) ? m.to : [];
+  const name = S.players[m.from]?.name || 'Someone';
+  if (me >= 0 && to.includes(me)) {
+    const now = Date.now(), c = ui.nudged[m.from];
+    const n = c && now - c.at < 3200 ? c.n + 1 : 1;
+    ui.nudged[m.from] = { n, at: now };
+    toast(n > 1 ? `${name} nudged you ×${n}` : `${name} nudged you`, 'sage', 'nudge:' + m.from);
+    buzz([30, 50, 30]);
+    if (document.hidden && !ui.titleFlash) flashTitle(`${name} nudged you`);
+    impulse($('.dock'), (g) => [{ transform: 'none' }, { transform: `translateX(${-6 * g}px)` }, { transform: `translateX(${5 * g}px)` }, { transform: `translateX(${-3 * g}px)` }, { transform: 'none' }], 380);
+    impulse($('.mine .hand'), (g) => [{ transform: 'none' }, { transform: `translateY(${-7 * g}px)`, offset: 0.35 }, { transform: 'translateY(1px)', offset: 0.7 }, { transform: 'none' }], 420);
+  }
+  for (const i of to) if (i !== me) impulse(whoEl(i), (g) => [{ transform: 'none' }, { transform: `translateY(${-5 * g}px) rotate(${-2 * g}deg)`, offset: 0.3 }, { transform: `rotate(${1.5 * g}deg)`, offset: 0.65 }, { transform: 'none' }], 440);
+  if (m.from !== me && !to.includes(m.from)) impulse(whoEl(m.from), (g) => [{ transform: 'none' }, { transform: `translateX(${3 * g}px)`, offset: 0.4 }, { transform: 'none' }], 260);
+}
+function flashTitle(text) {
+  clearInterval(ui.titleFlash);
+  let n = 0;
+  const stop = () => { clearInterval(ui.titleFlash); ui.titleFlash = 0; document.removeEventListener('visibilitychange', stop); if (S) render(); };
+  ui.titleFlash = setInterval(() => { if (!document.hidden || ++n > 12) return stop(); document.title = n % 2 ? text : 'Cactus'; }, 1000);
+  document.title = text;
+  document.addEventListener('visibilitychange', stop);
 }
 
 /* ---------- Queen peek ---------- */
