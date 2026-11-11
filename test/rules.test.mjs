@@ -599,10 +599,37 @@ function viewChecks(g) {
   }
 }
 
+// Table talk and fx go to everyone, so they may only name a card that is public at that moment.
+const SUITSYM = { S: "♠", H: "♥", D: "♦", C: "♣" };
+const prettyOf = (c) => (c[0] === "*" ? "Joker" : c.slice(0, -1) + SUITSYM[c.at(-1)]);
+function noLeaks(g, pid, m, res, logBefore, fxN0, discBefore, matchCard) {
+  const s = g.s;
+  let overlap = 0;
+  for (let k = Math.min(logBefore.length, s.log.length); k > 0; k--) if (logBefore.slice(-k).every((l, i) => l === s.log[i])) { overlap = k; break; }
+  const named = [];
+  for (const line of s.log.slice(overlap)) for (const x of line.matchAll(/(?:10|[2-9AJQK])[♠♥♦♣]|Joker/g)) named.push(x[0]);
+  const fxCard = s.fx && s.fx.n !== fxN0 && s.fx.card != null ? s.fx.card : null;
+  if (fxCard !== null) named.push(prettyOf(fxCard));
+  if (s.fx && s.fx.n !== fxN0) assert.ok(!("reveal" in s.fx), "fx must not carry a reveal");
+  if (named.length) {
+    const pub = new Set(s.discard.map(prettyOf));
+    if (s.status === "roundEnd") { for (const p of s.players) for (const c of p.hand) if (c) pub.add(prettyOf(c)); }
+    if (m.type === "match" && typeof matchCard === "string") pub.add(prettyOf(matchCard)); // the attempted card is shown to everyone
+    if (m.type === "take") discBefore.length && pub.add(prettyOf(discBefore.at(-1)));
+    for (const n of named) assert.ok(pub.has(n), `LEAK: ${n} named in ${JSON.stringify(s.log.slice(overlap))} fx=${JSON.stringify(s.fx)} after ${JSON.stringify(m)} by ${pid}`);
+  }
+  if (m.type === "queen" && res && res.reveal) {
+    assert.ok(!JSON.stringify(s).includes('"reveal"'), "reveal leaked into state");
+    for (const p of s.players) assert.ok(!JSON.stringify(view(s, p.id, g.online)).includes('"reveal"'), "reveal leaked into view");
+  } else assert.ok(!res || !res.reveal, "only a Queen peek returns a reveal");
+}
+
 function applyMove(g, pid, m) {
   const s = g.s;
   const before = norm(s), beforeS = JSON.parse(before), status0 = s.status;
   const callerSnap = s.cactusBy !== null && s.status === "play" ? JSON.stringify(s.players[s.cactusBy].hand) : null;
+  const logBefore = s.log, fxN0 = s.fx?.n || 0, discBefore = [...s.discard];
+  const matchCard = m?.type === "match" ? s.players.find((p) => p.id === pid)?.hand?.[m.si] : null;
   const leaverHand = m?.type === "leave" ? s.players.find((p) => p.id === pid)?.hand : null;
   let res;
   try { res = m?.type === "join" ? join(s, pid, m.name) : act(s, pid, m, g.online); } catch (e) { throw new Error(`act threw on ${JSON.stringify(m)} by ${pid}: ${e.message}`); }
@@ -613,6 +640,7 @@ function applyMove(g, pid, m) {
     return res;
   }
   stats.accepted++;
+  noLeaks(g, pid, m, res, logBefore, fxN0, discBefore, matchCard);
   if (status0 !== "peek" && s.status === "peek") { // a deal
     stats.rounds++;
     g.base = expectedMultiset(s.players.length);
