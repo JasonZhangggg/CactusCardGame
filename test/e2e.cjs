@@ -128,8 +128,11 @@ async function drawSwap(p, si) {
   await tap(p, `[data-anchor="p:${me}:${si}"].click`);
   await until(p, () => S.phase !== 'decide' || S.turn !== S.you || S.status !== 'play', null, 4000, 'swap to land');
 }
+// Calling Cactus takes two steps: the button, then the inline confirm.
 async function cactus(p) {
   await tap(p, '#cactusBtn');
+  eq((await st(p)).cactusBy, null, `[${p.label}] Cactus must not be called before the confirm`);
+  await tap(p, '#cactusConfirmBtn');
   await until(p, () => S.cactusBy === S.you && S.turn !== S.you, null, 4000, 'cactus called');
 }
 

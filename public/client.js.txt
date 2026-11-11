@@ -1,474 +1,992 @@
-const $app = document.getElementById('app'), $hdr = document.getElementById('hdr'), $toasts = document.getElementById('toasts');
-const SUITS = {S:'♠',H:'♥',D:'♦',C:'♣'};
-const rank = c => c.slice(0,-1), suit = c => c.slice(-1), isRed = c => 'HD'.includes(suit(c));
-const val = c => { const r = rank(c); if (r==='*') return -1; if (r==='A') return 1; if (r==='K') return isRed(c)?0:10; if (r==='J'||r==='Q') return 10; return +r; };
-const pretty = c => rank(c)==='*' ? 'Joker' : rank(c) + SUITS[suit(c)];
-const rankName = r => r==='*' ? 'Joker' : r;
-const esc = s => String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-const store = { get(k){ try { return localStorage.getItem(k); } catch { return null; } }, set(k,v){ try { localStorage.setItem(k,v); } catch {} } };
-const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+'use strict';
+/* Cactus client.
+   One state view from the server is patched into a persistent DOM. Card elements live as long
+   as their anchor (deck, discard, held, p:<player>:<slot>), so transitions, drags and focus
+   survive updates. legal() is the single place that decides what this player can do right now:
+   rendering, taps, drags and the instruction text all read from it. */
+
+const SUITS = { S: '♠', H: '♥', D: '♦', C: '♣' };
+const rank = (c) => c.slice(0, -1), suit = (c) => c.slice(-1), isRed = (c) => 'HD'.includes(suit(c));
+const val = (c) => { const r = rank(c); if (r === '*') return -1; if (r === 'A') return 1; if (r === 'K') return isRed(c) ? 0 : 10; if (r === 'J' || r === 'Q') return 10; return +r; };
+const pretty = (c) => (rank(c) === '*' ? 'Joker' : rank(c) + SUITS[suit(c)]);
+const rankName = (r) => (r === '*' ? 'Joker' : r);
+const POWER_NAME = { J: 'Jack', Q: 'Queen', A: 'Ace' };
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+const motionPref = matchMedia('(prefers-reduced-motion: reduce)');
+const calm = () => motionPref.matches;
+const EASE = 'cubic-bezier(.23,1,.32,1)', EASE_IO = 'cubic-bezier(.65,0,.35,1)';
+const $ = (s, r = document) => r.querySelector(s);
+const q = (anchor) => document.querySelector(`[data-anchor="${anchor}"]`);
+const names = (ps) => ps.map((p) => p.name).join(', ');
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 let pid = store.get('cactus-pid');
-if (!pid) { pid = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => (b%36).toString(36)).join(''); store.set('cactus-pid', pid); }
+if (!pid) { pid = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => (b % 36).toString(36)).join(''); store.set('cactus-pid', pid); }
 
 let ws = null, code = null, S = null, creating = false, retry = 0, retryTimer = null;
-let lastFx = null, prevFaces = {}, wasMyTurn = false, offline = false, prevStatus = null;
-const ui = { mode:null, sel:[], flash:{}, rulesOpen:false };
+let online = false;      // true once the current socket has delivered a state
+let L = null;            // legal actions for the current state, see legal()
+let pending = null;      // a move that was sent and not answered yet
+let drag = null;         // a pointer drag in progress
+let landing = null;      // where a dropped card visually landed, for the next animation
+let view = null;         // the current screen: { kind, root, update }
+let side = null;         // scoreboard, log and rules; persists across screens
+let lastFx = null, wasMyTurn = false, suppressClick = false;
+const ui = { mode: null, sel: [], flash: {}, cactusAsk: false, cactusTimer: 0, leaveAsk: false, leaveTimer: 0, reveal: null };
+
+/* ---------- tiny DOM kit ---------- */
+function h(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === false || v == null) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'text') e.textContent = v;
+    else if (k === 'html') e.innerHTML = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  e.append(...kids.flat().filter((x) => x != null && x !== false));
+  return e;
+}
+const setText = (e, t) => { if (e.textContent !== t) e.textContent = t; };
+const setHTML = (e, html) => { if (e._html !== html) { e.innerHTML = html; e._html = html; } };
+const tog = (e, cls, on) => e.classList.toggle(cls, !!on);
+const esc = (s) => String(s).replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+// Keyed children: existing nodes are reused, so their state and running animations survive.
+function syncList(parent, keys, make, update) {
+  const have = new Map();
+  for (const c of [...parent.children]) if (c._key !== undefined) have.set(c._key, c);
+  keys.forEach((k, i) => {
+    let c = have.get(k);
+    if (c) have.delete(k); else { c = make(k); c._key = k; }
+    if (parent.children[i] !== c) parent.insertBefore(c, parent.children[i] || null);
+    update(c, k, i);
+  });
+  for (const c of have.values()) c.remove();
+}
 
 /* ---------- connection ---------- */
-function send(m){ if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); else toast('Reconnecting… try that again in a moment.', 'warn'); }
-function route(){
-  const h = location.hash.replace('#','').toUpperCase();
+function send(m) { if (ws && ws.readyState === 1 && online) { ws.send(JSON.stringify(m)); return true; } return false; }
+function route() {
+  const hash = location.hash.replace('#', '').toUpperCase();
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   clearTimeout(retryTimer);
-  S = null; lastFx = null; prevFaces = {}; wasMyTurn = false;
-  code = /^[A-Z0-9]{4,8}$/.test(h) ? h : null;
-  if (!code) return renderEntry();
-  $hdr.innerHTML = '';
-  $app.innerHTML = `<div class="loading"><div class="card back pile"></div><div>Finding table ${esc(code)}…</div></div>`;
+  cancelDrag(); clearPending(false); closeReveal(true);
+  S = null; L = null; view = null; side = null; lastFx = null; wasMyTurn = false; online = false;
+  Object.assign(ui, { mode: null, sel: [], flash: {}, cactusAsk: false, leaveAsk: false });
+  document.body.classList.remove('offline');
+  code = /^[A-Z0-9]{4,8}$/.test(hash) ? hash : null;
+  renderHeader();
+  if (!code) return showEntry();
+  showLoading();
   connect();
 }
-function connect(){
+function connect() {
   const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/${code}`);
   ws = sock;
-  sock.onopen = () => {
-    retry = 0;
-    if (offline) { offline = false; toast('Back at the table.'); }
-    sock.send(JSON.stringify({type:'hello', pid, create:creating, name: store.get('cactus-name')||''})); creating = false;
-  };
-  sock.onmessage = e => {
-    const m = JSON.parse(e.data);
-    if (m.type === 'state') {
-      const roundChanged = S && S.round !== m.state.round;
-      if (roundChanged) { ui.mode = null; ui.sel = []; ui.flash = {}; }
-      S = m.state; render();
-    } else if (m.type === 'missing') { S = null; renderEntry(`There's no table called ${code}. Check the code, or start a new table.`); }
-    else if (m.type === 'error') toast(m.msg, 'warn');
-    else if (m.type === 'reveal') {
-      const k = m.pi+':'+m.si; ui.flash[k] = m.card; render();
-      setTimeout(() => { delete ui.flash[k]; render(); }, 3200);
-    }
-  };
+  sock.onopen = () => { sock.send(JSON.stringify({ type: 'hello', pid, create: creating, name: store.get('cactus-name') || '' })); creating = false; };
+  sock.onmessage = (e) => { if (ws === sock) onMessage(JSON.parse(e.data)); };
   sock.onclose = () => {
     if (ws !== sock) return;
-    if (S && !offline) { offline = true; toast('Connection lost. Reconnecting…', 'warn'); }
-    retryTimer = setTimeout(connect, Math.min(8000, 500 * 2 ** retry++));
+    setOnline(false);
+    retryTimer = setTimeout(connect, Math.min(4000, 400 * 2 ** retry++));
   };
+}
+function setOnline(v) {
+  if (online === v) return;
+  const was = online;
+  online = v;
+  document.body.classList.toggle('offline', !v);
+  if (!v) { cancelDrag(); clearPending(false); }
+  if (v) retry = 0;
+  if (v && !was && S) toast('Back at the table.');
+  if (S) render();
+}
+function onMessage(m) {
+  if (m.type === 'state') {
+    const prev = S;
+    S = m.state;
+    if (prev && prev.round !== S.round) Object.assign(ui, { mode: null, sel: [], flash: {} });
+    if (!online) { online = true; retry = 0; document.body.classList.remove('offline'); if (prev) toast('Back at the table.'); }
+    settlePending();
+    render();
+  } else if (m.type === 'missing') { S = null; view = null; renderHeader(); showEntry(`There's no table called ${code}. Check the code, or start a new table.`); }
+  else if (m.type === 'error') { clearPending(false); toast(m.msg, 'warn'); if (S) render(); }
+  else if (m.type === 'reveal') showReveal(m);
+}
+
+/* ---------- what can I do right now ---------- */
+// Everything this player may do in the current state, with its targets:
+//   tap:  anchor -> { msg } to send, { jack:anchor } to pick, or { deny:text } to explain a refusal
+//   drag: source anchor -> Map(target anchor -> { msg })
+//   seat: player index -> tap action (Ace targets)
+//   buttons: [{ id, label, cls, disabled, msg | run }], plus the instruction (title, hint).
+function legal() {
+  const A = { tap: new Map(), drag: new Map(), seat: new Map(), buttons: [], title: '', hint: '', canDeal: false, peekPick: false, cactusOk: false, cactusAsk: false };
+  if (!S) return A;
+  const me = S.you, P = S.players[me], st = S.status;
+  const isHost = me >= 0 && S.hostIdx === me;
+  const chooserHere = S.chooserIdx >= 0 && !!S.players[S.chooserIdx]?.online;
+  A.canDeal = me >= 0 && (S.chooserIdx === me || (isHost && !chooserHere));
+  const btn = (id, label, act = {}) => A.buttons.push({ id, label, cls: '', ...act });
+  const say = (t, hint = '') => { A.title = t; A.hint = hint; };
+  const slot = (pi, si) => `p:${pi}:${si}`;
+  const cardsOf = (pi) => (S.players[pi]?.hand || []).flatMap((c, si) => (c ? [[pi, si]] : []));
+  const addDrag = (from, to, msg) => { if (!A.drag.has(from)) A.drag.set(from, new Map()); A.drag.get(from).set(to, { msg }); };
+  const T = S.players[S.turn], tName = T?.name || 'Someone';
+
+  if (me < 0) {
+    if (st === 'lobby' || st === 'roundEnd') btn('sitBtn', 'Sit down', { cls: 'primary', run: sitDown });
+    else say(`${tName}'s turn`, "You're watching. You can sit down as soon as this round ends.");
+    return finish(A);
+  }
+
+  if (st === 'lobby' || st === 'roundEnd') {
+    A.peekPick = A.canDeal;
+    const few = S.players.length < 2;
+    if (A.canDeal) btn('startBtn', few ? 'Waiting for a second player' : st === 'lobby' ? 'Deal the cards' : `Deal round ${S.round + 1}`, { cls: 'primary', disabled: few, msg: { type: 'start' } });
+    if (st === 'roundEnd') {
+      const chooser = S.players[S.chooserIdx];
+      if (S.chooserIdx === me) say('You won the round', 'Pick how many cards everyone peeks at, then deal the next round.');
+      else if (A.canDeal) say(`Round ${S.round} is over`, `${chooser?.name || 'The winner'} is away, so you can deal instead.`);
+      else say(`Round ${S.round} is over`, `${chooser?.name || 'The winner'} won, so they pick how many cards everyone peeks at and deal.`);
+    }
+    return finish(A);
+  }
+
+  if (st === 'peek') {
+    const away = S.players.filter((p) => !p.ready && !p.online);
+    if (!P.ready) {
+      const shown = P.hand.filter((c) => c && c !== 'X').length;
+      const need = Math.min(S.peekCount, P.hand.filter(Boolean).length);
+      const left = need - shown;
+      if (left > 0) P.hand.forEach((c, si) => { if (c === 'X') A.tap.set(slot(me, si), { msg: { type: 'peek', si } }); });
+      btn('readyBtn', 'Ready', { cls: 'primary', disabled: left > 0, msg: { type: 'ready' } });
+      if (S.peekCount === 0) say('No peeking this round', 'Press Ready when you are.');
+      else if (left > 0) say(`Tap ${plural(left, 'card')} to peek`, need > 1 ? `Only you can see them. ${shown} of ${need} seen.` : 'Only you can see it.');
+      else say('Memorize these', "They'll flip back over when you press Ready.");
+    } else {
+      say(`Waiting for ${names(S.players.filter((x) => !x.ready))}`, 'They are still memorizing their cards.');
+    }
+    if (isHost && away.length) btn('skipTurnBtn', `Start without ${names(away)}`, { msg: { type: 'skipTurn' } });
+    return finish(A);
+  }
+
+  // st === 'play'
+  const myTurn = S.turn === me;
+  const line = S.powers || [], ap = line[0] || null;
+  const mp = ap && ap.who === me ? ap.power : null;
+  const top = S.discardTop, topR = top ? rankName(rank(top)) : null;
+  const holding = myTurn && S.phase === 'decide';
+  const canMatch = !!top && !holding && P.hand.some(Boolean);
+  const locked = (pi) => pi === S.cactusBy;
+  const lockMsg = "The Cactus caller's cards are locked.";
+  const fromMatch = mp && !ap.own ? ' (from your match)' : '';
+  const matchHint = canMatch ? `Have a ${topR}? Drag it onto the pile to match.` : '';
+  const join = (...xs) => xs.filter(Boolean).join(' ');
+
+  // Matching is the speed move: drag any of your cards onto the pile whenever it's allowed.
+  if (canMatch) for (const [pi, si] of cardsOf(me)) addDrag(slot(pi, si), 'discard', { type: 'match', si });
+
+  if (ui.mode === 'match' && canMatch) {
+    for (const [pi, si] of cardsOf(me)) A.tap.set(slot(pi, si), { msg: { type: 'match', si }, endMatch: true });
+    say('Tap the card to throw on the pile', `Only a ${topR} matches. A wrong guess costs you a penalty card.`);
+  } else if (mp === 'J') {
+    const ok = S.players.flatMap((_, pi) => (locked(pi) ? [] : cardsOf(pi)));
+    for (const [pi, si] of ok) {
+      A.tap.set(slot(pi, si), { jack: slot(pi, si) });
+      for (const [qi, qj] of ok) if (qi !== pi || qj !== si) addDrag(slot(pi, si), slot(qi, qj), { type: 'jack', a: [pi, si], b: [qi, qj] });
+    }
+    if (S.cactusBy !== null) for (const [pi, si] of cardsOf(S.cactusBy)) A.tap.set(slot(pi, si), { deny: lockMsg });
+    say(`Jack${fromMatch}: pick 2 cards to swap (${ui.sel.length} of 2)`, join('Tap two cards, or drag one onto the other. Nobody sees them.', S.cactusBy !== null && lockMsg));
+  } else if (mp === 'Q') {
+    S.players.forEach((_, pi) => { for (const [, si] of cardsOf(pi)) A.tap.set(slot(pi, si), { msg: { type: 'queen', pi, si } }); });
+    say(`Queen${fromMatch}: peek at any card`, 'Tap any card on the table. Only you will see it.');
+  } else if (mp === 'A') {
+    S.players.forEach((_, pi) => {
+      if (pi === me) return;
+      const act = locked(pi) ? { deny: "The Cactus caller's hand is locked." } : { msg: { type: 'ace', pi } };
+      for (const [, si] of cardsOf(pi)) A.tap.set(slot(pi, si), act);
+      A.seat.set(pi, act);
+    });
+    say(`Ace${fromMatch}: pick who draws a card`, "Tap any card in that player's hand. They get one extra face-down card.");
+  } else {
+    const mine = line.findIndex((x) => x.who === me);
+    if (mine > 0) say(`Your ${POWER_NAME[line[mine].power]} is ${mine === 1 ? 'next' : 'waiting'} in line`, `Wait for ${S.players[ap.who].name} to finish their ${POWER_NAME[ap.power]}${mine > 1 ? ` and ${mine - 1} more` : ''}. You can keep matching.`);
+    else if (ap && !ap.own) say(`${S.players[ap.who].name} is using a matched ${POWER_NAME[ap.power]}`, join(`Then ${myTurn ? 'your' : `${tName}'s`} turn carries on.`, matchHint));
+    else if (!myTurn) {
+      if (S.phase === 'decide') say(S.drawnFrom === 'discard' ? `${tName} took the ${pretty(S.drawn)}` : `${tName} drew a card`, join('Watch which card it replaces.', matchHint));
+      else if (S.phase === 'power') say(S.power === 'J' ? `${tName} is swapping two cards` : S.power === 'A' ? `${tName} is choosing who draws a card` : `${tName} is peeking at a card`, S.power === 'J' ? 'Keep an eye on yours.' : matchHint);
+      else say(`${tName}'s turn`, join(S.cactusBy !== null && 'Cactus was called.', matchHint));
+    } else if (S.phase === 'draw') {
+      if (S.deckCount > 0) A.tap.set('deck', { msg: { type: 'draw' } });
+      if (top) A.tap.set('discard', { msg: { type: 'take' } });
+      A.cactusOk = S.cactusBy === null;
+      say(S.cactusBy !== null ? 'Your last turn' : 'Your turn', join('Tap the deck to draw, or the discard pile to take its top card.', A.cactusOk && 'Think your hand is lowest? Call Cactus instead.'));
+    } else if (S.phase === 'decide') {
+      const any = P.hand.some(Boolean);
+      P.hand.forEach((c, si) => { if (c || !any) { A.tap.set(slot(me, si), { msg: { type: 'swap', si } }); addDrag('held', slot(me, si), { type: 'swap', si }); } });
+      say(S.drawnFrom === 'discard' ? `You took the ${pretty(S.drawn)}` : `You drew the ${pretty(S.drawn)}`,
+        any ? 'Tap or drag one of your cards to swap it in. The card you replace is played: a Jack, Queen or Ace uses its power.' : 'Your hand is empty: tap a slot to put it there.');
+    }
+  }
+
+  if (mp) btn('skipBtn', 'Skip power', { msg: { type: 'skip' }, clearSel: true });
+  if (A.cactusOk && ui.cactusAsk) {
+    A.cactusAsk = true;
+    btn('cactusConfirmBtn', 'Yes, call Cactus', { cls: 'primary', msg: { type: 'cactus' } });
+    btn('cactusCancelBtn', 'Not yet', { run: cancelCactus });
+    say('Call Cactus now?', 'Everyone else gets one last turn, then hands are scored. If anyone beats your total, you draw a penalty card.');
+  } else if (A.cactusOk) btn('cactusBtn', 'Call Cactus', { cls: 'accent', run: askCactus });
+  if (canMatch && !A.cactusAsk) btn('matchBtn', ui.mode === 'match' ? 'Cancel match' : 'Match a card', { cls: ui.mode === 'match' ? 'on' : '', run: toggleMatch });
+  if (isHost) {
+    if (ap && !ap.own && ap.who !== me && !S.players[ap.who]?.online) btn('skipTurnBtn', `Skip ${S.players[ap.who].name}'s ${POWER_NAME[ap.power]}`, { msg: { type: 'skipTurn' } });
+    else if (!myTurn && T && !T.online) btn('skipTurnBtn', `Skip ${tName}`, { msg: { type: 'skipTurn' } });
+  }
+  return finish(A);
+}
+function finish(A) {
+  if (online) return A;
+  A.tap.clear(); A.drag.clear(); A.seat.clear(); A.peekPick = false; A.cactusAsk = false;
+  A.buttons.forEach((b) => (b.disabled = true));
+  A.title = 'Reconnecting…'; A.hint = 'The connection dropped. Moves are paused until you are back at the table.';
+  A.offline = true;
+  return A;
+}
+// The action a pending key refers to, in the current legal set.
+function actionFor(key) {
+  if (key.startsWith('#')) { const b = L.buttons.find((x) => '#' + x.id === key); return b && !b.disabled ? b : null; }
+  if (key.startsWith('drag:')) { const [a, b] = key.slice(5).split('>'); return L.drag.get(a)?.get(b) || null; }
+  if (key.startsWith('seat:')) return L.seat.get(+key.slice(5)) || null;
+  return L.tap.get(key) || null;
+}
+
+/* ---------- sending: one move in flight at a time ---------- */
+function fire(key, msg, el, ghost = null) {
+  if (pending || !online) return false;
+  if (ui.cactusAsk) cancelCactus(true);
+  if (!send(msg)) return false;
+  pending = { key, json: JSON.stringify(msg), el, ghost, timer: setTimeout(() => { clearPending(false); if (S) render(); }, 3500) };
+  el?.classList.add('sent');
+  document.body.classList.add('busy');
+  return true;
+}
+// Called on every state: the move is answered once it is no longer offered as the same move,
+// or the last move on the table was about this player.
+function settlePending() {
+  if (!pending) return;
+  L = legal();
+  const a = actionFor(pending.key);
+  const fx = S.fx, aboutMe = fx && fx.n !== lastFx && (fx.who === S.you || fx.by === S.you);
+  if (!a || !a.msg || JSON.stringify(a.msg) !== pending.json || aboutMe) clearPending(true);
+}
+function clearPending(answered) {
+  if (!pending) return;
+  const p = pending; pending = null;
+  clearTimeout(p.timer);
+  p.el?.classList.remove('sent');
+  document.body.classList.remove('busy');
+  if (p.ghost) {
+    if (answered) landing = { anchor: p.key.slice(5).split('>')[0], ghost: p.ghost };
+    else snapBack(p.ghost, p.el);
+  }
+}
+
+/* ---------- input ---------- */
+function onTapCard(el) {
+  if (!L) return;
+  const a = el.dataset.anchor, act = L.tap.get(a);
+  if (!act) return nudgePrompt();
+  if (act.deny) { toast(act.deny, 'warn'); return shake(el); }
+  if (pending) return;
+  if (act.jack) {
+    const at = ui.sel.indexOf(a);
+    if (at >= 0) ui.sel.splice(at, 1); else ui.sel.push(a);
+    if (ui.sel.length === 2) {
+      const [x, y] = ui.sel.map((s) => s.split(':').slice(1).map(Number));
+      ui.sel = [];
+      fire(a, { type: 'jack', a: x, b: y }, el);
+    }
+    return render();
+  }
+  if (act.endMatch) ui.mode = null;
+  fire(a, act.msg, el);
+  render();
+}
+function onTapSeat(pi, el) {
+  const act = L?.seat.get(pi);
+  if (!act) return;
+  if (act.deny) return toast(act.deny, 'warn');
+  if (fire('seat:' + pi, act.msg, el)) render();
+}
+function onButton(el) {
+  const b = L?.buttons.find((x) => x.id === el.id);
+  if (!b || b.disabled) return;
+  if (b.run) return b.run();
+  if (pending) return;
+  if (b.clearSel) ui.sel = [];
+  if (fire('#' + b.id, b.msg, el)) render();
+}
+function toggleMatch() { ui.mode = ui.mode === 'match' ? null : 'match'; ui.sel = []; render(); }
+function askCactus() {
+  ui.cactusAsk = true;
+  clearTimeout(ui.cactusTimer);
+  ui.cactusTimer = setTimeout(() => cancelCactus(), 6000);
+  render();
+}
+function cancelCactus(quiet) { ui.cactusAsk = false; clearTimeout(ui.cactusTimer); if (!quiet && S) render(); }
+function sitDown() {
+  const input = $('#sitName');
+  const v = (input?.value || '').trim().slice(0, 16);
+  if (!v) { input?.focus(); return toast('Enter your name first.', 'warn'); }
+  store.set('cactus-name', v);
+  send({ type: 'join', name: v });
+}
+async function invite() {
+  const url = location.href;
+  if (navigator.share && matchMedia('(pointer: coarse)').matches) { try { await navigator.share({ title: 'Cactus', text: `Join my Cactus table ${code}`, url }); return; } catch (e) { if (e?.name === 'AbortError') return; } }
+  try { await navigator.clipboard.writeText(url); toast('Invite link copied. Send it to as many people as you like.'); } catch { toast(url); }
+}
+function leave() {
+  const midRound = S && S.you >= 0 && (S.status === 'peek' || S.status === 'play');
+  if (midRound && !ui.leaveAsk) {
+    ui.leaveAsk = true; clearTimeout(ui.leaveTimer);
+    ui.leaveTimer = setTimeout(() => { ui.leaveAsk = false; renderHeader(); }, 3500);
+    return renderHeader();
+  }
+  if (S && S.you >= 0 && (S.status === 'lobby' || S.status === 'roundEnd')) send({ type: 'leave' });
+  ui.leaveAsk = false;
+  location.hash = '';
+}
+
+document.addEventListener('click', (e) => {
+  if (suppressClick) { suppressClick = false; return; }
+  const t = e.target;
+  if (!(t instanceof Element)) return;
+  const card = t.closest('.card[data-anchor]');
+  if (card) return onTapCard(card);
+  const seat = t.closest('[data-seat]');
+  if (seat) return onTapSeat(+seat.dataset.seat, seat);
+  const peek = t.closest('[data-peek]');
+  if (peek) { if (L?.peekPick && !peek.disabled) send({ type: 'setPeek', n: +peek.dataset.peek }); return; }
+  const b = t.closest('button[id]');
+  if (!b) return;
+  if (b.id === 'copyBtn' || b.id === 'inviteBtn') return invite();
+  if (b.id === 'leaveBtn') return leave();
+  onButton(b);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { if (ui.reveal) return closeReveal(); if (drag) return cancelDrag(); if (ui.cactusAsk) return cancelCactus(); if (ui.mode) return toggleMatch(); }
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const card = e.target instanceof Element && e.target.closest('.card[data-anchor]');
+  if (card) { e.preventDefault(); onTapCard(card); }
+});
+
+/* ---------- drag and drop ---------- */
+let pressed = null;
+document.addEventListener('pointerdown', (e) => {
+  if (!(e.target instanceof Element)) return;
+  if (ui.reveal && !e.target.closest('.reveal')) closeReveal();
+  const el = e.target.closest('.card[data-anchor]');
+  if (!el) return;
+  pressed = el; el.classList.add('press');
+  if (drag || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  const a = el.dataset.anchor;
+  if (!L?.drag.has(a) || pending) return;
+  drag = { a, el, id: e.pointerId, x0: e.clientX, y0: e.clientY, on: false, over: null, targets: L.drag.get(a) };
+  if (e.pointerType === 'mouse') e.preventDefault();
+});
+document.addEventListener('pointermove', (e) => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.x0, dy = e.clientY - drag.y0;
+  if (!drag.on) { if (Math.hypot(dx, dy) < 7) return; startDrag(); }
+  const tilt = Math.max(-6, Math.min(6, dx / 30));
+  drag.ghost.style.transform = `translate(${dx}px,${dy}px) rotate(${tilt}deg) scale(1.06)`;
+  drag.over = pickTarget(e.clientX, e.clientY);
+  paintDrag();
+}, { passive: true });
+const unpress = () => { pressed?.classList.remove('press'); pressed = null; };
+document.addEventListener('pointerup', (e) => { unpress(); if (drag && e.pointerId === drag.id) drop(); });
+document.addEventListener('pointercancel', (e) => { unpress(); if (drag && e.pointerId === drag.id) cancelDrag(); });
+
+function startDrag() {
+  const r = drag.el.getBoundingClientRect();
+  const g = drag.el.cloneNode(true);
+  for (const at of ['data-anchor', 'data-face', 'role', 'tabindex']) g.removeAttribute(at);
+  g.classList.remove('click', 'sel', 'sent', 'press', 'drag', 'drop-ok', 'drop-hover');
+  g.classList.add('ghost');
+  g.style.cssText = `left:${r.left}px;top:${r.top}px;--w:${r.width}px`;
+  $('#layer').append(g);
+  Object.assign(drag, { on: true, ghost: g, r0: r });
+  ui.sel = [];
+  if (ui.mode === 'match') ui.mode = null;
+  document.body.classList.add('dragging');
+  render();
+}
+function pickTarget(x, y) {
+  let best = null, bestD = Infinity;
+  for (const a of drag.targets.keys()) {
+    const el = q(a); if (!el) continue;
+    const r = el.getBoundingClientRect(), pad = 14;
+    if (x < r.left - pad || x > r.right + pad || y < r.top - pad || y > r.bottom + pad) continue;
+    const d = Math.hypot(x - (r.left + r.width / 2), y - (r.top + r.height / 2));
+    if (d < bestD) { bestD = d; best = a; }
+  }
+  return best;
+}
+function drop() {
+  const d = drag; drag = null;
+  document.body.classList.remove('dragging');
+  if (!d.on) return paintDrag(); // a plain tap: the click handler takes it
+  suppressClick = true; setTimeout(() => (suppressClick = false), 0);
+  const t = d.over && d.targets.get(d.over), target = d.over && q(d.over);
+  if (t && target && !pending && online) {
+    const tr = target.getBoundingClientRect(), r0 = d.r0;
+    const dx = tr.left + tr.width / 2 - (r0.left + r0.width / 2), dy = tr.top + tr.height / 2 - (r0.top + r0.height / 2);
+    d.ghost.style.transition = `transform 160ms ${EASE}`;
+    d.ghost.style.transform = `translate(${dx}px,${dy}px) scale(${tr.width / r0.width})`;
+    d.ghost.classList.add('sent');
+    if (fire(`drag:${d.a}>${d.over}`, t.msg, d.el, d.ghost)) { d.el.classList.add('lifted'); return render(); }
+  }
+  snapBack(d.ghost, d.el);
+  render();
+}
+function snapBack(ghost, el) {
+  if (!ghost) return;
+  if (calm()) { ghost.remove(); el?.classList.remove('lifted'); return; }
+  ghost.classList.remove('sent');
+  ghost.style.transition = `transform 220ms ${EASE}`;
+  ghost.style.transform = 'none';
+  setTimeout(() => { ghost.remove(); if (!pending || pending.el !== el) el?.classList.remove('lifted'); }, 230);
+}
+function cancelDrag(why) {
+  if (!drag) return;
+  const d = drag; drag = null;
+  document.body.classList.remove('dragging');
+  if (d.on) { snapBack(d.ghost, d.el); if (why) toast(why, 'warn'); }
+  paintDrag();
+}
+// After every render: a drag survives updates while it stays legal, and is cancelled cleanly when it doesn't.
+function syncDrag() {
+  if (!drag) return;
+  const t = L.drag.get(drag.a), el = q(drag.a);
+  if (!t || !el || pending) return cancelDrag(drag.on ? "That move isn't possible any more." : null);
+  drag.targets = t; drag.el = el;
+  if (drag.over && !t.has(drag.over)) drag.over = null;
+  paintDrag();
+}
+function paintDrag() {
+  const on = drag?.on;
+  document.querySelectorAll('.card[data-anchor]').forEach((el) => {
+    const a = el.dataset.anchor;
+    tog(el, 'lifted', (on && drag.a === a) || (pending?.ghost && pending.el === el));
+    tog(el, 'drop-ok', on && drag.targets.has(a));
+    tog(el, 'drop-hover', on && drag.over === a);
+  });
+  const dl = $('.pile-label.disc');
+  if (dl) tog(dl, 'go', on && drag.targets.has('discard'));
 }
 
 /* ---------- feedback ---------- */
-function toast(text, kind=''){
-  const el = document.createElement('div');
-  el.className = 'toast ' + kind; el.textContent = text;
-  $toasts.appendChild(el);
-  while ($toasts.children.length > 3) $toasts.firstChild.remove();
-  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 320); }, 3200);
+function toast(text, kind = '') {
+  const box = $('#toasts');
+  const el = h('div', { class: 'toast ' + kind, role: 'status', text });
+  box.append(el);
+  while (box.children.length > 3) box.firstChild.remove();
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 260); }, 3200);
 }
-function banner(big, small){
-  const el = document.createElement('div');
-  el.className = 'banner'; el.innerHTML = `<div>${esc(big)}${small ? `<small>${esc(small)}</small>` : ''}</div>`;
-  document.body.appendChild(el); setTimeout(() => el.remove(), 1900);
+function banner(big, small) {
+  const el = h('div', { class: 'banner', 'aria-hidden': 'true' }, h('div', {}, h('b', { text: big }), small && h('small', { text: small })));
+  document.body.append(el);
+  setTimeout(() => el.remove(), 1900);
+}
+function shake(el) { if (el && !calm()) el.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-4px)' }, { transform: 'translateX(4px)' }, { transform: 'translateX(0)' }], { duration: 220, easing: 'ease-out' }); }
+function nudgePrompt() {
+  const p = $('.prompt');
+  if (!p || calm()) return;
+  p.animate([{ backgroundColor: 'var(--sage-tint)' }, { backgroundColor: 'transparent' }], { duration: 700, easing: 'ease-out' });
 }
 
-/* ---------- pieces ---------- */
-const AV = ['var(--av1)','var(--av2)','var(--av3)','var(--av4)','var(--av5)','var(--av6)'];
-const avatar = (i, name, lg) => `<span class="av ${lg?'lg':''}" style="background:${AV[i % AV.length]}" aria-hidden="true">${esc((name||'?').trim().charAt(0).toUpperCase() || '?')}</span>`;
-
-function cardHtml(c, {cls='', click=false, anchor='', sel=false, pts=false}={}){
-  const a = anchor ? ` data-anchor="${anchor}" data-face="${c===null?'':c}"` : '';
-  const k = `${click?' click':''}${sel?' sel':''} ${cls}`;
-  const attrs = click ? ` role="button" tabindex="0"` : '';
-  if (c===null) return `<div class="card empty${k}"${a} aria-label="Empty slot"></div>`;
-  if (c==='X') return `<div class="card back${k}"${a}${attrs} aria-label="Face-down card"></div>`;
+/* ---------- cards ---------- */
+function faceHtml(c, pts) {
+  if (c === null || c === '' || c === 'X') return '';
   const r = rank(c), s = SUITS[suit(c)], v = val(c);
-  if (r==='*') return `<div class="card joker${k}"${a}${attrs} aria-label="Joker, minus 1 point">
-    <div class="idx">★</div><div class="jk"><span>★</span><small>Joker</small></div><div class="idx b">★</div>
-    ${pts ? `<span class="pts">−1 pt</span>` : ''}</div>`;
-  const middle = 'JQK'.includes(r) ? `<div class="court"><span>${r}</span><small>${s}</small></div>` : `<div class="pip">${s}</div>`;
-  return `<div class="card${isRed(c)?' red':''}${k}"${a}${attrs} aria-label="${r} of ${s}, ${v} points">
-    <div class="idx">${r}<i>${s}</i></div>${middle}<div class="idx b">${r}<i>${s}</i></div>
-    ${pts ? `<span class="pts${v===0?' zero':''}">${v} pt${v===1?'':'s'}</span>` : ''}</div>`;
+  const badge = pts ? `<span class="pts${v <= 0 ? ' low' : ''}">${v === -1 ? '−1' : v} pt${v === 1 || v === -1 ? '' : 's'}</span>` : '';
+  if (r === '*') return `<span class="idx">★</span><span class="jk"><b>★</b><small>Joker</small></span><span class="mini">★</span>${badge}`;
+  const mid = 'JQK'.includes(r) ? `<span class="court"><b>${r}</b><small>${s}</small></span>` : `<span class="pip">${s}</span>`;
+  return `<span class="idx">${r}<i>${s}</i></span>${mid}<span class="idx b">${r}<i>${s}</i></span><span class="mini">${r}<i>${s}</i></span>${badge}`;
 }
-function rulesHtml(open=false){ return `
-  <details class="rules glass" ${(open||ui.rulesOpen)?'open':''}><summary>How to play</summary><ul>
-    <li>Everyone gets <b>4 face-down cards</b>. At the start of each round you peek at a few of your own; the last round's winner decides how many.</li>
-    <li>On your turn, <b>draw</b> from the deck or <b>take the top discard</b>, then swap it with one of your cards. You can't throw away the card you just drew.</li>
-    <li>The card you swap out goes on the discard pile. If it's a <b>Jack</b>, you blind-swap any two cards. A <b>Queen</b> lets you peek at any one card. An <b>Ace</b> makes another player draw a card.</li>
-    <li>Points: Joker −1, red King 0, Ace 1, 2–10 face value, Jack, Queen and black King 10.</li>
-    <li><b>Match</b> any time: throw one of your cards onto a discard of the same rank. Guess wrong and you take a penalty card. Matching a Jack, Queen or Ace lets you use its power. If someone is already using a power, yours waits in line until theirs is done.</li>
-    <li>Think you're lowest? Call <b>Cactus</b> at the start of your turn instead of drawing. Your cards are locked: nobody's Jack or Ace can touch them. Everyone else gets one last turn, then hands are scored. If someone beats your total, you draw one extra card and it counts.</li>
-  </ul>
-  <div class="values">${['*R','KH','AS','7D','10C','JH','QS','KS'].map(c => cardHtml(c,{pts:true})).join('')}</div>
-  </details>`; }
+function cardLabel(c) {
+  if (c === null || c === '') return 'Empty slot';
+  if (c === 'X') return 'Face-down card';
+  if (rank(c) === '*') return 'Joker, minus 1 point';
+  return `${rank(c)} of ${SUITS[suit(c)]}, ${val(c)} points`;
+}
+function newCard(anchor, cls = '') { return h('div', { class: 'card ' + cls, 'data-anchor': anchor }); }
+// Repaints a card only when its face changes; remembers the old face so animate() can flip it.
+function paintCard(el, c, pts = false) {
+  const f = c == null ? '' : c;
+  if (el.dataset.face === f && el._pts === pts) return;
+  if (el.dataset.face !== undefined && el.dataset.face !== f) el._was = el.dataset.face;
+  el.dataset.face = f; el._pts = pts;
+  tog(el, 'empty', f === ''); tog(el, 'back', f === 'X');
+  tog(el, 'red', f && f !== 'X' && isRed(f) && rank(f) !== '*'); tog(el, 'joker', f && f !== 'X' && rank(f) === '*');
+  el.innerHTML = faceHtml(f, pts);
+  el.setAttribute('aria-label', cardLabel(f));
+}
+function staticCard(c, cls = '', pts = false) { const el = h('div', { class: 'card ' + cls }); paintCard(el, c, pts); return el; }
+// Interaction classes from the legal set.
+function markCard(el) {
+  const a = el.dataset.anchor, t = L.tap.get(a), live = !!(t && !t.deny);
+  tog(el, 'click', live);
+  tog(el, 'drag', L.drag.has(a));
+  tog(el, 'sel', ui.sel.includes(a));
+  tog(el, 'locked', t?.deny);
+  tog(el, 'sent', pending && pending.el === el);
+  if (live) { el.tabIndex = 0; el.setAttribute('role', 'button'); } else { el.removeAttribute('tabindex'); el.removeAttribute('role'); }
+}
+function syncHand(box, pi) {
+  const p = S.players[pi];
+  box.dataset.rows = Math.max(2, Math.ceil(p.hand.length / 2));
+  syncList(box, p.hand.map((_, si) => si), (si) => newCard(`p:${pi}:${si}`, pi === S.you ? 'me' : 'sm'), (el, si) => {
+    const face = ui.flash[`${pi}:${si}`] || p.hand[si];
+    paintCard(el, face, S.status === 'roundEnd' || (pi === S.you && !!face && face !== 'X'));
+    markCard(el);
+  });
+}
+const avatar = (i, name, cls = '') => `<span class="av ${cls}" aria-hidden="true">${esc((name || '?').trim().charAt(0).toUpperCase() || '?')}</span>`;
 
-/* ---------- entry ---------- */
-function renderEntry(msg=''){
-  $hdr.innerHTML = '';
+/* ---------- screens ---------- */
+function renderHeader() {
+  const box = $('#hdr');
+  if (!code || !S) { box.replaceChildren(); box._code = null; return; }
+  if (box._code !== code) {
+    box._code = code;
+    box.replaceChildren(
+      h('span', { class: 'conn', id: 'conn', role: 'status', 'aria-live': 'polite' }),
+      h('span', { class: 'chip', title: 'Table code' }, h('span', { class: 'chip-l', text: 'Table' }), h('b', { text: code })),
+      h('button', { class: 'btn small', id: 'copyBtn', type: 'button' }, 'Invite'),
+      h('button', { class: 'btn small quiet', id: 'leaveBtn', type: 'button' }, 'Leave'));
+  }
+  setText($('#conn'), online ? '' : 'Reconnecting…');
+  const lb = $('#leaveBtn');
+  setText(lb, ui.leaveAsk ? 'Leave table?' : 'Leave');
+  tog(lb, 'warn', ui.leaveAsk);
+}
+function showLoading() {
+  $('#app').replaceChildren(h('div', { class: 'loading' }, staticCard('X', 'bob'), h('p', { text: `Finding table ${code}…` })));
+}
+function showEntry(msg = '') {
+  view = null;
   const name = store.get('cactus-name') || '';
-  $app.innerHTML = `
-  <section class="hero">
-    <div>
-      <h1>Low hand<br><em>wins.</em></h1>
-      <p class="lede">Cactus is a memory card game for 2 or more players. Peek, swap, remember, and call it when you think you're lowest.</p>
-      <div class="fan" aria-hidden="true">${cardHtml('KH',{pts:true})}${cardHtml('AS')}${cardHtml('2D')}${cardHtml('X')}</div>
-    </div>
-    <div class="glass form">
-      <h2>Pull up a chair</h2>
-      ${msg ? `<p class="err">${esc(msg)}</p>` : ''}
-      <label class="label" for="nameIn">Your name</label>
-      <input id="nameIn" maxlength="16" placeholder="e.g. Sam" autocomplete="nickname" value="${esc(name)}">
-      <button class="btn primary" id="newBtn">Start a new table</button>
-      <div class="or">or join friends</div>
-      <div class="joinrow"><input id="codeIn" maxlength="8" placeholder="CODE" aria-label="Table code" autocomplete="off"><button class="btn" id="joinBtn">Join</button></div>
-    </div>
-  </section>
-  ${rulesHtml()}`;
-  const getName = () => { const n = document.getElementById('nameIn').value.trim().slice(0,16); if (n) store.set('cactus-name', n); return n; };
-  document.getElementById('newBtn').onclick = () => {
-    if (!getName()) { document.getElementById('nameIn').focus(); return toast('Enter your name first.', 'warn'); }
-    creating = true;
-    location.hash = Array.from({length:5}, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.floor(Math.random()*31)]).join('');
-  };
+  const nameIn = h('input', { id: 'nameIn', maxlength: 16, placeholder: 'e.g. Sam', autocomplete: 'nickname', autocapitalize: 'words', enterkeyhint: 'go', value: name });
+  const codeIn = h('input', { id: 'codeIn', maxlength: 8, placeholder: 'CODE', 'aria-label': 'Table code', autocomplete: 'off', autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'go' });
+  const getName = () => { const n = nameIn.value.trim().slice(0, 16); if (n) store.set('cactus-name', n); else { nameIn.focus(); toast('Enter your name first.', 'warn'); } return n; };
+  const start = () => { if (!getName()) return; creating = true; location.hash = Array.from({ length: 5 }, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 31)]).join(''); };
   const join = () => {
-    if (!getName()) { document.getElementById('nameIn').focus(); return toast('Enter your name first.', 'warn'); }
-    const c = document.getElementById('codeIn').value.trim().toUpperCase();
-    if (!/^[A-Z0-9]{4,8}$/.test(c)) return toast('Table codes are 4–8 letters or numbers.', 'warn');
+    if (!getName()) return;
+    const c = codeIn.value.trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,8}$/.test(c)) { codeIn.focus(); return toast('Table codes are 4–8 letters or numbers.', 'warn'); }
     location.hash = c;
   };
-  document.getElementById('joinBtn').onclick = join;
-  document.getElementById('codeIn').onkeydown = e => { if (e.key === 'Enter') join(); };
+  nameIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') (codeIn.value.trim() ? join : start)(); });
+  codeIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') join(); });
+  $('#app').replaceChildren(h('div', { class: 'entry' },
+    h('section', { class: 'hero' },
+      h('div', { class: 'hero-copy' },
+        h('p', { class: 'eyebrow', text: 'A memory card game for 2 or more' }),
+        h('h1', { html: 'Low hand<br><em>wins.</em>' }),
+        h('p', { class: 'lede', text: "Peek at your cards, swap them blind, remember where everything went, and call Cactus when you think you're lowest." }),
+        h('div', { class: 'fan', 'aria-hidden': 'true' }, staticCard('KH', '', true), staticCard('AS'), staticCard('*B'), staticCard('X'))),
+      h('div', { class: 'panel entry-form' },
+        h('h2', { text: 'Pull up a chair' }),
+        msg && h('p', { class: 'err', role: 'alert', text: msg }),
+        h('label', { class: 'label', for: 'nameIn', text: 'Your name' }), nameIn,
+        h('button', { class: 'btn primary big', id: 'newBtn', type: 'button', onclick: start }, 'Start a new table'),
+        h('div', { class: 'or', text: 'or join friends' }),
+        h('div', { class: 'joinrow' }, codeIn, h('button', { class: 'btn big', id: 'joinBtn', type: 'button', onclick: join }, 'Join')))),
+    rulesEl()));
+}
+function rulesEl() {
+  return h('details', { class: 'rules panel' }, h('summary', {}, h('span', { text: 'How to play' })),
+    h('ol', { html: `
+      <li>Everyone gets <b>4 face-down cards</b> in two columns. At the start of a round you peek at a few of your own; the last round's winner decides how many.</li>
+      <li>On your turn, <b>draw</b> from the deck or <b>take the top discard</b>, then swap it with one of your cards. You can't throw away the card you just drew.</li>
+      <li>The card you swap out is played. A <b>Jack</b> blind-swaps any two cards, a <b>Queen</b> lets you peek at any card, an <b>Ace</b> makes another player draw a card.</li>
+      <li><b>Match</b> any time: drag one of your cards onto a discard of the same rank. Guess wrong and you take a penalty card. A matched Jack, Queen or Ace gets used too, in line behind any power already being used.</li>
+      <li>Think you're lowest? Call <b>Cactus</b> at the start of your turn instead of drawing. Your cards are locked, everyone else gets one last turn, then hands are scored. If someone beats your total, you draw one extra card and it counts.</li>` }),
+    h('div', { class: 'values' }, ['*R', 'KH', 'AS', '7D', '10C', 'JH', 'QS', 'KS'].map((c) => staticCard(c, '', true))));
 }
 
-/* ---------- clicks ---------- */
-const myTurn = () => S.status==='play' && S.turn===S.you;
-// S.powers lists Jacks, Queens and Aces waiting to be used, oldest first; only the first can be used.
-// While a matched one (own: false) is in line, the turn can't move on.
-const activePower = () => (S.status==='play' && S.powers && S.powers[0]) || null;
-const matchedWaiting = () => S.status==='play' && (S.powers || []).some(p => !p.own);
-const myPower = () => { const ap = activePower(); return ap && ap.who===S.you ? ap.power : null; };
-const POWER_NAME = { J:'Jack', Q:'Queen', A:'Ace' };
-function onCard(pi, si){
-  if (!S) return;
-  const mi = S.you, me = S.players[mi];
-  if (S.status==='peek' && pi===mi && !me.ready) return send({type:'peek', si});
-  if (S.status!=='play') return;
-  if (ui.mode==='match') { if (pi!==mi) return; ui.mode=null; render(); return send({type:'match', si}); }
-  const mp = myPower();
-  if (!mp) { if (myTurn() && !matchedWaiting() && S.phase==='decide' && pi===mi) send({type:'swap', si}); return; }
-  if (mp==='J') {
-    if (pi===S.cactusBy) return toast("The Cactus caller's cards are locked.", 'warn');
-    const k = pi+':'+si, at = ui.sel.indexOf(k);
-    if (at>=0) ui.sel.splice(at,1); else ui.sel.push(k);
-    if (ui.sel.length===2) { const [a,b] = ui.sel.map(x => x.split(':').map(Number)); ui.sel = []; send({type:'jack', a, b}); }
-    return render();
+function buildSide() {
+  const board = h('div', { class: 'board' }), logBox = h('div', { class: 'log' });
+  const root = h('aside', { class: 'side' },
+    h('section', { class: 'panel' }, h('h3', { class: 'label', text: 'Scores · lowest leads' }), board),
+    h('section', { class: 'panel' }, h('h3', { class: 'label', text: 'Table talk' }), logBox),
+    rulesEl());
+  return {
+    root,
+    update() {
+      const order = S.players.map((_, i) => i).sort((a, b) => S.players[a].total - S.players[b].total || a - b);
+      syncList(board, order, () => h('div', { class: 'brow' }), (row, i) => {
+        const p = S.players[i];
+        tog(row, 'me', i === S.you);
+        setHTML(row, `${avatar(i, p.name)}<span class="nm">${esc(p.name)}</span><span class="tot">${p.total}</span>`);
+      });
+      const top = logBox.scrollTop;
+      setHTML(logBox, (S.log || []).slice().reverse().map((l) => `<div>${esc(l)}</div>`).join(''));
+      logBox.scrollTop = top;
+    },
+  };
+}
+
+function peekPicker() {
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Cards to peek at' }, [0, 1, 2, 3, 4].map((n) => h('button', { type: 'button', 'data-peek': n, text: String(n) })));
+  const root = h('div', { class: 'peekrow' }, h('span', { class: 'label', text: 'Cards to peek at' }), seg);
+  root.update = () => seg.querySelectorAll('[data-peek]').forEach((b) => { b.setAttribute('aria-pressed', String(S.peekCount === +b.dataset.peek)); b.disabled = !L.peekPick; });
+  return root;
+}
+function syncButtons(box, buttons) {
+  syncList(box, buttons.map((b) => b.id), (id) => h('button', { id, type: 'button', class: 'btn' }), (el, id) => {
+    const b = buttons.find((x) => x.id === id);
+    setText(el, b.label);
+    el.className = `btn ${b.cls || ''}`;
+    el.disabled = !!b.disabled;
+    tog(el, 'sent', pending && pending.el === el);
+  });
+}
+
+function buildLobby() {
+  const seats = h('div', { class: 'seats' });
+  const inviteSpot = h('button', { class: 'spot open', id: 'inviteBtn', type: 'button' }, h('span', { class: 'plus', 'aria-hidden': 'true', text: '+' }), 'Invite players', h('small', { text: 'Copy the link' }));
+  const heading = h('h2', {}), sub = h('p', { class: 'muted sub' });
+  const picker = peekPicker(), note = h('p', { class: 'muted note' }), actions = h('div', { class: 'actions mid' });
+  const sitName = h('input', { id: 'sitName', maxlength: 16, placeholder: 'Your name', 'aria-label': 'Your name', autocomplete: 'nickname', enterkeyhint: 'go', value: store.get('cactus-name') || '' });
+  sitName.addEventListener('keydown', (e) => { if (e.key === 'Enter') sitDown(); });
+  const sitForm = h('div', { class: 'sitform' }, sitName);
+  const card = h('section', { class: 'panel lobby' },
+    h('div', { class: 'ticket' }, h('span', { class: 'label', text: 'Table' }), h('b', { text: code })),
+    heading, sub, seats, picker, sitForm, actions, note);
+  const root = h('div', { class: 'game lobby-screen' }, h('div', { class: 'lobby-col' }, card), side.root);
+  return {
+    kind: 'lobby', root,
+    update() {
+      const me = S.you, seated = me >= 0;
+      setText(heading, seated ? (S.players.length < 2 ? 'Waiting for friends' : 'Everyone here?') : S.status === 'lobby' || S.status === 'roundEnd' ? 'Take a seat' : 'Round in progress');
+      setText(sub, seated ? 'Send friends the invite link, or have them open this site and enter the code.' : `${plural(S.players.length, 'player')} at this table.`);
+      syncList(seats, S.players.map((_, i) => i), () => h('div', { class: 'spot' }), (el, i) => {
+        const p = S.players[i];
+        setHTML(el, `${avatar(i, p.name, 'lg')}<span class="nm">${esc(p.name)}</span>${i === me ? '<span class="tag">You</span>' : ''}${i === S.hostIdx ? '<span class="tag sage">Host</span>' : ''}${!p.online ? '<span class="tag off">Away</span>' : ''}`);
+      });
+      if (seated) { if (inviteSpot.parentNode !== seats || seats.lastChild !== inviteSpot) seats.append(inviteSpot); } else inviteSpot.remove();
+      picker.hidden = !seated; picker.update();
+      sitForm.hidden = seated;
+      syncButtons(actions, L.buttons);
+      const host = S.players[S.hostIdx];
+      setText(note, seated && !L.canDeal ? `${host?.name || 'The host'} deals when everyone's here.` : L.offline ? 'Reconnecting…' : '');
+      note.hidden = !note.textContent;
+      side.update();
+    },
+  };
+}
+
+function buildTable() {
+  const watch = h('div', { class: 'watching' }, h('h2', { text: 'Round in progress' }), h('p', { class: 'muted', text: 'You can sit down as soon as it ends. This page updates by itself.' }));
+  const who = h('div', { class: 'who' }), order = h('div', { class: 'order' });
+  const turnbar = h('div', { class: 'turnbar' }, who, order);
+  const opps = h('div', { class: 'opps' });
+  const deck = newCard('deck', 'pile'), disc = newCard('discard', 'pile'), held = newCard('held', 'pile');
+  const deckLabel = h('span', { class: 'pile-label' }), discLabel = h('span', { class: 'pile-label disc' }), heldLabel = h('span', { class: 'pile-label held-l' });
+  const heldCol = h('div', { class: 'pile-col held' }, held, heldLabel);
+  const center = h('div', { class: 'center' },
+    h('div', { class: 'pile-col' }, h('div', { class: 'stack deck' }, deck), deckLabel),
+    h('div', { class: 'pile-col' }, h('div', { class: 'stack disc' }, disc), discLabel), heldCol);
+  const resTitle = h('h2', {}), resRows = h('div', { class: 'rows' }), picker = peekPicker();
+  const results = h('section', { class: 'results' }, resTitle, resRows, picker);
+  const myPlate = h('div', { class: 'plate' }), myHand = h('div', { class: 'hand' }), emptyNote = h('p', { class: 'muted', text: "You'll be dealt in next round." });
+  const mine = h('div', { class: 'mine' }, myPlate, myHand, emptyNote);
+  const pTitle = h('b', { class: 'title' }), pHint = h('span', { class: 'hint' });
+  const prompt = h('div', { class: 'prompt', 'aria-live': 'polite' }, pTitle, pHint);
+  const actions = h('div', { class: 'actions' }), timer = h('div', { class: 'ask-timer' });
+  const dock = h('div', { class: 'dock' }, prompt, actions, timer);
+  const zone = h('div', { class: 'zone' }, center, mine);
+  const play = h('section', { class: 'play' }, watch, turnbar, results, opps, zone, dock);
+  const root = h('div', { class: 'game' }, play, side.root);
+
+  function seatEl(pi) {
+    const plate = h('div', { class: 'plate', 'data-seat': pi }), hand = h('div', { class: 'hand' }), score = h('div', { class: 'score' });
+    const el = h('div', { class: 'seat' }, plate, hand, score);
+    el._parts = { plate, hand, score };
+    return el;
   }
-  if (mp==='Q') send({type:'queen', pi, si});
-  if (mp==='A') { if (pi===S.you) return; if (pi===S.cactusBy) return toast("The Cactus caller's hand is locked.", 'warn'); send({type:'ace', pi}); }
-}
+  function plateHtml(pi, extra = '') {
+    const p = S.players[pi];
+    const tags = [
+      !p.online && '<span class="tag off">Away</span>',
+      S.cactusBy === pi && `<span class="tag sage">${S.status === 'play' ? 'Cactus · locked' : 'Cactus'}</span>`,
+      S.status === 'peek' && p.ready && '<span class="tag sage">Ready</span>',
+    ].filter(Boolean).join('');
+    const turn = S.status === 'play' && S.turn === pi;
+    return `${avatar(pi, p.name, turn ? 'now' : '')}<span class="nm">${esc(p.name)}${pi === S.you ? '<span class="you"> (you)</span>' : ''}</span>${tags}${extra}`;
+  }
 
-/* ---------- table ---------- */
-function handHtml(pi){
-  const p = S.players[pi], mine = pi===S.you, turn = myTurn() && !matchedWaiting(), mp = myPower();
-  const peeked = p.hand.filter(c => c && c!=='X').length;
-  return `<div class="hand">` + p.hand.map((c, si) => {
-    const k = pi+':'+si;
-    const shown = ui.flash[k] || c;
-    let click = false;
-    if (c) {
-      if (S.status==='peek' && mine && !p.ready && c==='X' && peeked < S.peekCount) click = true;
-      if (S.status==='play') {
-        if (ui.mode==='match') click = mine;
-        else if (mp==='J') click = pi!==S.cactusBy;
-        else if (mp==='Q') click = true;
-        else if (mp==='A') click = pi!==S.you && pi!==S.cactusBy;
-        else if (turn && S.phase==='decide') click = mine;
+  return {
+    kind: 'table', root,
+    update() {
+      const me = S.you, st = S.status, playing = st === 'play', peeking = st === 'peek', ended = st === 'roundEnd';
+      const myTurn = playing && S.turn === me;
+      watch.hidden = me >= 0;
+      play.classList.toggle('my-turn', myTurn);
+
+      // turn bar
+      tog(turnbar, 'yours', myTurn);
+      const T = S.players[S.turn];
+      const cactusTag = S.cactusBy !== null && !ended ? `<span class="tag ${myTurn ? 'inv' : 'sage'}">Cactus called · last turns</span>` : '';
+      setHTML(who, peeking ? `<span>Round ${S.round} · peek at ${plural(S.peekCount, 'card')}</span>`
+        : ended ? `<span>Round ${S.round} over</span>`
+        : myTurn ? `<span>${S.cactusBy !== null ? 'Your last turn' : 'Your turn'}</span>${cactusTag}`
+        : `${avatar(S.turn, T?.name)}<span class="nm">${esc(T?.name || '')}'s turn</span>${cactusTag}`);
+      order.setAttribute('aria-label', peeking ? 'Who is ready' : 'Turn order');
+      syncList(order, S.players.map((_, i) => i), () => h('span', { class: 'step' }), (el, i) => {
+        const p = S.players[i];
+        const on = peeking ? p.ready : playing && i === S.turn;
+        el.className = `step${on ? ' now' : ''}${!p.online ? ' away' : ''}${i === me ? ' me' : ''}`;
+        el.title = p.name + (peeking ? (p.ready ? ' is ready' : ' is peeking') : '');
+        setHTML(el, avatar(i, p.name));
+      });
+
+      // opponents
+      const others = S.players.map((_, i) => i).filter((i) => i !== me);
+      opps.dataset.n = others.length;
+      syncList(opps, others, seatEl, (el, pi) => {
+        const { plate, hand, score } = el._parts;
+        plate.dataset.seat = pi;
+        tog(el, 'turn', playing && S.turn === pi);
+        tog(el, 'away', !S.players[pi].online);
+        const seatAct = L.seat.get(pi);
+        tog(plate, 'click', seatAct && !seatAct.deny);
+        setHTML(plate, plateHtml(pi));
+        syncHand(hand, pi);
+        const sc = ended && S.last ? S.last.scores[pi] : undefined;
+        score.hidden = sc === undefined;
+        if (sc !== undefined) { setText(score, `${sc} pts`); tog(score, 'win', S.last.winners.includes(pi)); }
+      });
+
+      // piles
+      center.hidden = ended;
+      paintCard(deck, S.deckCount ? 'X' : null); markCard(deck);
+      paintCard(disc, S.discardTop); markCard(disc);
+      setText(deckLabel, L.tap.has('deck') ? 'Tap to draw' : `Deck · ${S.deckCount}`);
+      tog(deckLabel, 'go', L.tap.has('deck'));
+      setText(discLabel, L.tap.has('discard') ? 'Tap to take' : drag?.on && drag.targets.has('discard') ? 'Drop to match' : 'Discard');
+      tog(discLabel, 'go', L.tap.has('discard'));
+      const holding = playing && !!S.drawn;
+      heldCol.hidden = !holding;
+      if (holding) {
+        paintCard(held, S.drawn, S.drawn !== 'X'); markCard(held);
+        setText(heldLabel, myTurn ? 'You hold' : `${T?.name} holds`);
+        tog(heldCol, 'yours', myTurn);
+      } else { held.dataset.face = ''; held._was = undefined; }
+      if (!holding && held.isConnected) held.remove(); else if (holding && !held.isConnected) heldCol.prepend(held);
+
+      // results
+      results.hidden = !ended || !S.last;
+      if (ended && S.last) {
+        const wn = S.last.winners.map((i) => S.players[i]?.name || '').join(' & ');
+        setText(resTitle, `${wn} win${S.last.winners.length > 1 ? '' : 's'} round ${S.round}`);
+        const ord = S.players.map((_, i) => i).filter((i) => S.last.scores[i] !== undefined).sort((a, b) => S.last.scores[a] - S.last.scores[b] || a - b);
+        syncList(resRows, ord, () => h('div', { class: 'rrow' }), (row, i, n) => {
+          const p = S.players[i];
+          tog(row, 'win', S.last.winners.includes(i));
+          row.style.setProperty('--i', n);
+          setHTML(row, `<span class="place">${n + 1}</span>${avatar(i, p.name)}<span class="nm">${esc(p.name)}${S.last.cactusBy === i ? ' <span class="tag sage">Cactus</span>' : ''}${S.last.cactusBy === i && S.last.penalty ? ` <span class="tag">+${pretty(S.last.penalty)} penalty</span>` : ''}</span><span class="pts">${S.last.scores[i]}</span><span class="tot">${p.total} total</span>`);
+        });
+        picker.update();
+        picker.hidden = !L.canDeal;
       }
-    } else if (S.status==='play' && pi===S.you && myTurn() && !matchedWaiting() && !mp && S.phase==='decide' && !p.hand.some(Boolean)) {
-      click = true;
-    }
-    return cardHtml(shown, {click, anchor:'p:'+k, cls: mine?'me':'', sel: ui.sel.includes(k), pts: S.status==='roundEnd' || (mine && shown!=='X')});
-  }).join('') + `</div>`;
-}
-function prompt(){
-  const p = S.players[S.you];
-  if (S.status==='peek') {
-    if (p.ready) return [`Waiting for ${S.players.filter(x=>!x.ready).map(x=>esc(x.name)).join(', ')}`, 'They are still memorizing their cards.'];
-    if (S.peekCount===0) return ['No peeking this round', 'Press Ready when you are.'];
-    const left = S.peekCount - p.hand.filter(c => c && c!=='X').length;
-    return left > 0 ? [`Tap ${left} card${left===1?'':'s'} to peek`, 'Only you can see them.'] : ['Memorize these', "They'll flip back over when you press Ready."];
-  }
-  if (S.status!=='play') return ['', ''];
-  const top = S.discardTop ? rankName(rank(S.discardTop)) : null;
-  if (ui.mode==='match') return ['Tap the card to throw on the pile', `Only a ${top} matches. A wrong guess costs you a penalty card.`];
-  const matchHint = top ? `Know you have a ${top}? Tap Match a card.` : '';
-  const mp = myPower(), ap = activePower();
-  const matched = mp && !ap.own ? ' (from your match)' : '';
-  if (mp==='J') return [`Jack${matched}: pick 2 cards to swap (${ui.sel.length} of 2)`, "Any cards on the table. Nobody sees them. The Cactus caller's cards are locked."];
-  if (mp==='A') return [`Ace${matched}: pick who draws a card`, "Tap any card in that player's hand. They get one extra face-down card."];
-  if (mp==='Q') return [`Queen${matched}: peek at any card`, 'Tap any card on the table. Only you will see it.'];
-  const mine = (S.powers || []).findIndex(p => p.who===S.you);
-  if (mine > 0) return [`Your ${POWER_NAME[S.powers[mine].power]} is ${mine === 1 ? 'next' : 'waiting'} in line`, `Wait for ${esc(S.players[ap.who].name)} to finish their ${POWER_NAME[ap.power]}${mine > 1 ? ` and ${mine - 1} more` : ''}. You can keep matching.`];
-  if (ap && !ap.own) return [`${esc(S.players[ap.who].name)} is using a matched ${POWER_NAME[ap.power]}`, `Then ${esc(S.players[S.turn].name)}'s turn carries on. ${matchHint}`];
-  if (!myTurn()) {
-    const t = esc(S.players[S.turn].name);
-    if (S.phase==='decide') return S.drawnFrom==='discard' ? [`${t} took the ${pretty(S.drawn)}`, 'Watch which card it replaces.'] : [`${t} drew a card`, 'Watch which card it replaces.'];
-    if (S.phase==='power') return S.power==='J' ? [`${t} is swapping two cards`, 'Keep an eye on yours.'] : S.power==='A' ? [`${t} is choosing who draws a card`, matchHint] : [`${t} is peeking at a card`, matchHint];
-    return [`${t}'s turn`, S.cactusBy!==null ? `Cactus was called. ${matchHint}` : matchHint];
-  }
-  if (S.phase==='draw') return [S.cactusBy!==null ? 'Your last turn' : 'Your turn', 'Tap the deck to draw, or tap the discard pile to take its top card. Think your hand is lowest? Call Cactus instead.'];
-  if (S.phase==='decide') return [S.drawnFrom==='discard' ? `You took the ${pretty(S.drawn)}` : `You drew the ${pretty(S.drawn)}`, 'Tap one of your cards to swap it in. The card you replace is played: a Jack, Queen or Ace uses its power.'];
-  return ['', ''];
-}
-function seatHtml(pi){
-  const p = S.players[pi];
-  const turn = S.status==='play' && S.turn===pi;
-  const sc = S.status==='roundEnd' && S.last ? S.last.scores[pi] : undefined;
-  const tags = [
-    !p.online ? '<span class="tag off">Away</span>' : '',
-    S.cactusBy===pi ? '<span class="tag bloom">Cactus</span>' : '',
-    S.status==='peek' ? `<span class="tag">${p.ready?'Ready':'Peeking'}</span>` : '',
-    turn ? '<span class="tag bloom">Turn</span>' : '',
-  ].join('');
-  return `<div class="seat ${turn?'turn':''}">
-    <div class="plate">${avatar(pi,p.name)}<span>${esc(p.name)}</span>${tags}</div>
-    ${p.hand.length ? handHtml(pi) : '<span class="muted" style="font-size:12px">Joins next round</span>'}
-    ${sc!==undefined?`<div class="score ${S.last.winners.includes(pi)?'win':''}">${sc}</div>`:''}
-  </div>`;
-}
-function peekPicker(canSet){
-  return `<div class="peekrow"><span class="label">Cards to peek at</span>
-    <div class="seg" role="group" aria-label="Cards to peek at">${[0,1,2,3,4].map(n => `<button data-peek="${n}" aria-pressed="${S.peekCount===n}" ${canSet?'':'disabled'}>${n}</button>`).join('')}</div></div>`;
-}
-function sideHtml(){
-  const rows = S.players.map((p,i)=>({p,i})).sort((a,b)=>a.p.total-b.p.total);
-  return `<aside class="side">
-    <div class="glass panel"><span class="label">Scores · lowest leads</span><div class="board">
-      ${rows.map(({p,i})=>`<div class="brow ${i===S.you?'me':''}">${avatar(i,p.name)}<span class="nm">${esc(p.name)}</span><span class="tot">${p.total}</span></div>`).join('')}
-    </div></div>
-    <div class="glass panel"><span class="label">Table talk</span><div class="log">${(S.log||[]).slice().reverse().map(l=>`<div>${esc(l)}</div>`).join('')}</div></div>
-    ${rulesHtml()}
-  </aside>`;
+
+      // my hand
+      mine.hidden = me < 0;
+      if (me >= 0) {
+        const P = S.players[me];
+        const sc = ended && S.last ? S.last.scores[me] : undefined;
+        setHTML(myPlate, plateHtml(me, sc !== undefined ? `<span class="tag ${S.last.winners.includes(me) ? 'sage' : ''}">${sc} pts</span>` : ''));
+        tog(mine, 'turn', myTurn);
+        myHand.hidden = !P.hand.length; emptyNote.hidden = !!P.hand.length;
+        syncHand(myHand, me);
+      }
+
+      // instruction and actions
+      setText(pTitle, L.title); setText(pHint, L.hint);
+      prompt.hidden = !L.title;
+      tog(dock, 'ask', L.cactusAsk);
+      tog(dock, 'act', L.tap.size > 0 || L.drag.has('held') || L.buttons.some((b) => !b.disabled && b.cls === 'primary'));
+      tog(dock, 'off', L.offline);
+      if (L.cactusAsk && !timer._on) { timer._on = true; timer.replaceChildren(h('i')); } else if (!L.cactusAsk) { timer._on = false; timer.replaceChildren(); }
+      syncButtons(actions, L.buttons);
+      side.update();
+    },
+  };
 }
 
-function render(){
+/* ---------- render ---------- */
+function render() {
   if (!S) return;
-  const before = capture();
-  const mi = S.you;
-  $hdr.innerHTML = `<span class="chip">Table <b>${esc(code)}</b></span><button class="btn small" id="copyBtn">Copy invite link</button><button class="btn small" id="leaveBtn">Leave</button>`;
-  const isHost = S.hostIdx===mi;
-  const chooserHere = S.chooserIdx>=0 && S.players[S.chooserIdx].online;
-  const canDeal = S.chooserIdx===mi || (isHost && !chooserHere);
-
-  if (mi < 0) {
-    const n = store.get('cactus-name') || '';
-    const canSit = S.status==='lobby' || S.status==='roundEnd';
-    $app.innerHTML = `<div class="layout"><div class="glass lobby">
-      <div class="ticket"><span class="label">Table</span><b>${esc(code)}</b></div>
-      <h2>${canSit ? 'Take a seat' : 'Round in progress'}</h2>
-      <div class="seats">${S.players.map((p,i)=>`<div class="spot">${avatar(i,p.name,true)}<span class="nm">${esc(p.name)}</span></div>`).join('')}</div>
-      ${canSit ? `<div style="display:flex;flex-direction:column;gap:10px;width:min(100%,340px)"><input id="sitName" maxlength="16" value="${esc(n)}" placeholder="Your name" aria-label="Your name"><button class="btn primary" id="sitBtn">Sit down</button></div>` : `<p class="muted">You can sit down as soon as this round ends. This page will update by itself.</p>`}
-    </div>${sideHtml()}</div>`;
-    const sit = () => { const v = document.getElementById('sitName').value.trim().slice(0,16); if (!v) return toast('Enter your name first.', 'warn'); store.set('cactus-name', v); send({type:'join', name:v}); };
-    const b = document.getElementById('sitBtn'); if (b) { b.onclick = sit; document.getElementById('sitName').onkeydown = e => { if (e.key==='Enter') sit(); }; }
-    return wire(before);
-  }
-
-  if (S.status==='lobby') {
-        $app.innerHTML = `<div class="layout"><div class="glass lobby">
-      <div class="ticket"><span class="label">Table</span><b>${esc(code)}</b></div>
-      <p class="muted" style="margin:0;max-width:42ch">Send friends the invite link, or have them open this site and enter the code.</p>
-      <div class="seats">
-        ${S.players.map((p,i)=>`<div class="spot">${avatar(i,p.name,true)}<span class="nm">${esc(p.name)}</span>${i===S.hostIdx?'<span class="tag sand">Host</span>':''}${!p.online?'<span class="tag off">Away</span>':''}</div>`).join('')}
-        <button class="spot open" id="inviteBtn"><span class="plus" aria-hidden="true">+</span>Invite players<small>No limit</small></button>
-      </div>
-      ${peekPicker(canDeal)}
-      ${canDeal ? `<button class="btn primary" id="startBtn" ${S.players.length<2?'disabled':''}>${S.players.length<2?'Waiting for a second player':'Deal the cards'}</button>` : `<p class="muted" style="margin:0">${esc(S.players[S.hostIdx]?.name||'The host')} deals when everyone's here.</p>`}
-    </div>${sideHtml()}</div>`;
-    return wire(before);
-  }
-
-  const opps = S.players.map((_,i)=>i).filter(i=>i!==mi);
-  const turn = myTurn(), me = S.players[mi];
-  let actions = '';
-  const awayPeekers = S.status==='peek' ? S.players.filter(p => !p.ready && !p.online) : [];
-  if (isHost && awayPeekers.length) actions += `<button class="btn" id="skipTurnBtn">Start without ${awayPeekers.map(p=>esc(p.name)).join(', ')}</button>`;
-  if (S.status==='peek' && !me.ready) {
-    const left = Math.min(S.peekCount, me.hand.filter(Boolean).length) - me.hand.filter(c => c && c!=='X').length;
-    actions += `<button class="btn primary" id="readyBtn" ${left>0?'disabled':''}>Ready</button>`;
-  }
-  if (S.status==='play') {
-    if (turn && !matchedWaiting() && S.phase==='draw') actions += `${S.cactusBy===null?'<button class="btn sand" id="cactusBtn" title="Everyone else gets one last turn, then hands are scored">Call Cactus</button>':''}`;
-    if (myPower()) actions += `<button class="btn" id="skipBtn">Skip power</button>`;
-    const canMatch = S.discardTop && !(myTurn() && S.phase==='decide');
-    actions += `<button class="btn ${ui.mode==='match'?'on':''}" id="matchBtn" ${canMatch?'':'disabled'}>${ui.mode==='match'?'Cancel match':'Match a card'}</button>`;
-    if (isHost && !turn && !S.players[S.turn].online) actions += `<button class="btn" id="skipTurnBtn">Skip ${esc(S.players[S.turn].name)}</button>`;
-  }
-  let results = '';
-  if (S.status==='roundEnd' && S.last) {
-    const order = S.players.map((p,i)=>i).filter(i => S.last.scores[i]!==undefined).sort((a,b)=>S.last.scores[a]-S.last.scores[b]);
-    const wn = S.last.winners.map(i => esc(S.players[i]?.name||'')).join(' & ');
-    const chooserName = esc(S.players[S.chooserIdx]?.name || 'The host');
-    results = `<div class="glass results">
-      <h2>${wn} win${S.last.winners.length>1?'':'s'}</h2>
-      <div class="rows">${order.map(i=>`<div class="rrow ${S.last.winners.includes(i)?'win':''}">${avatar(i,S.players[i].name)}<span class="nm">${esc(S.players[i].name)}${S.last.cactusBy===i?' <span class="tag bloom">Cactus</span>':''}${S.last.cactusBy===i && S.last.penalty?` <span class="tag">+${pretty(S.last.penalty)} penalty</span>`:''}</span><span class="pts">${S.last.scores[i]}</span><span class="tot">${S.players[i].total} total</span></div>`).join('')}</div>
-      ${peekPicker(canDeal)}
-      ${canDeal?`<button class="btn primary" id="startBtn">Deal round ${S.round+1}</button>`:`<p class="muted" style="margin:0;text-align:center">${chooserName} won, so they pick how many cards everyone peeks at and deal.</p>`}
-    </div>`;
-  }
-  const [title, hint] = prompt();
-  const held = S.status==='play' && S.drawn;
-  const deckClick = turn && !matchedWaiting() && S.phase==='draw' && S.deckCount>0 && ui.mode!=='match';
-  const discClick = turn && !matchedWaiting() && ui.mode!=='match' && S.phase==='draw' && S.discardTop ? 'take' : false;
-  const peeking = S.status==='peek';
-  const turnbar = S.status==='play' || peeking ? `<div class="turnbar ${turn?'mine':''}">
-        <div class="who">${peeking ? `<span>Round ${S.round} · peek at ${S.peekCount} card${S.peekCount===1?'':'s'}</span>` : turn ? 'Your turn' : `${avatar(S.turn, S.players[S.turn].name)}<span>${esc(S.players[S.turn].name)}'s turn</span>`}${S.cactusBy!==null?'<span class="tag">Cactus called · last turns</span>':''}</div>
-        <div class="order" aria-label="${peeking ? 'Who is ready' : 'Turn order'}">${S.players.map((p,i)=>`<span class="step ${peeking ? (p.ready?'now':'') : i===S.turn?'now':''}" title="${esc(p.name)}${peeking ? (p.ready?' is ready':' is peeking') : ''}">${avatar(i,p.name)}</span>`).join(peeking ? '' : '<span class="arrow" aria-hidden="true">›</span>')}</div>
-      </div>` : '';
-  document.title = S.status==='play' && turn ? 'Your turn · Cactus' : 'Cactus';
-  $app.innerHTML = `<div class="layout"><div class="table">
-      ${turnbar}
-      <div class="opps ${opps.length>5?'many':''} ${opps.length>9?'lots':''}">${opps.map(seatHtml).join('')}</div>
-      ${results}
-      <div class="center">
-        <div class="pile-col"><div class="stack deck">${cardHtml(S.deckCount?'X':null,{cls:'pile', anchor:'deck', click:deckClick})}</div><span class="pile-label">${deckClick?'Tap to draw':'Deck · '+S.deckCount}</span></div>
-        <div class="pile-col"><div class="stack disc">${cardHtml(S.discardTop,{cls:'pile', anchor:'discard', click:!!discClick})}</div><span class="pile-label ${discClick==='play'?'go':''}">${discClick==='play'?'Tap to play':discClick==='take'?'Tap to take':'Discard'}</span></div>
-        ${held?`<div class="pile-col held">${cardHtml(S.drawn,{cls:'pile', anchor:'held', pts: S.drawn!=='X'})}<span class="pile-label">${turn?'You hold':esc(S.players[S.turn].name)+' holds'}</span></div>`:''}
-      </div>
-      <div class="mine ${turn?'turn':''}">
-        <div class="plate">${avatar(mi,me.name)}<span>${esc(me.name)}</span>${S.cactusBy===mi?'<span class="tag bloom">Cactus</span>':''}${S.status==='roundEnd'&&S.last&&S.last.scores[mi]!==undefined?`<span class="tag sand">${S.last.scores[mi]} pts</span>`:''}</div>
-        ${me.hand.length ? handHtml(mi) : '<p class="muted">You\'ll be dealt in next round.</p>'}
-        ${title?`<div class="prompt">${title}${hint?`<span class="hint">${hint}</span>`:''}</div>`:''}
-        <div class="actions">${actions}</div>
-      </div>
-    </div>${sideHtml()}</div>`;
-  wire(before);
+  L = legal();
+  if (!L.cactusOk && ui.cactusAsk) { ui.cactusAsk = false; clearTimeout(ui.cactusTimer); }
+  renderHeader();
+  const kind = S.status === 'lobby' || (S.you < 0 && S.status === 'roundEnd') ? 'lobby' : 'table';
+  if (!side) side = buildSide();
+  let fresh = false;
+  if (!view || view.kind !== kind) { view = kind === 'lobby' ? buildLobby() : buildTable(); $('#app').replaceChildren(view.root); fresh = true; }
+  const before = fresh ? {} : capture();
+  view.update();
+  const myTurn = S.status === 'play' && S.turn === S.you;
+  document.title = myTurn ? 'Your turn · Cactus' : S.status === 'peek' && S.you >= 0 && !S.players[S.you].ready ? 'Peek · Cactus' : 'Cactus';
+  if (kind === 'table') animate(before, fresh);
+  else lastFx = S.fx ? S.fx.n : 0;
+  if (landing) { landing.ghost.remove(); landing = null; }
+  document.querySelectorAll('.card.lifted').forEach((el) => { if (!(drag?.on && drag.el === el) && !(pending?.ghost && pending.el === el)) el.classList.remove('lifted'); });
+  syncDrag();
+  if (!drag) paintDrag();
+  wasMyTurn = myTurn;
 }
 
 /* ---------- motion ---------- */
-function capture(){
+function capture() {
   const m = {};
-  document.querySelectorAll('[data-anchor]').forEach(el => { m[el.dataset.anchor] = el.getBoundingClientRect(); });
+  document.querySelectorAll('.card[data-anchor]').forEach((el) => { m[el.dataset.anchor] = el.getBoundingClientRect(); });
+  if (landing) m[landing.anchor] = landing.ghost.getBoundingClientRect();
   return m;
 }
-function fly(el, src, delay=0, dur=520){
-  if (!el || !src || reduceMotion) return;
+function fly(el, src, delay = 0, dur = 420) {
+  if (!el || !src || calm()) return;
   const r = el.getBoundingClientRect();
-  if (!r.width) return;
+  if (!r.width || !src.width) return;
   const dx = src.left - r.left, dy = src.top - r.top, s = src.width / r.width;
   if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
   el.classList.add('flying');
-  const a = el.animate([
-    { transform:`translate(${dx}px,${dy}px) scale(${s}) rotate(-4deg)` },
-    { transform:'none' }
-  ], { duration:dur, delay, easing:'cubic-bezier(.2,.8,.2,1)', fill:'backwards' });
+  const a = el.animate([{ transform: `translate(${dx}px,${dy}px) scale(${s}) rotate(-3deg)` }, { transform: 'none' }], { duration: dur, delay, easing: EASE_IO, fill: 'backwards' });
   a.onfinish = a.oncancel = () => el.classList.remove('flying');
 }
-function slap(el, delay){
-  if (!el || reduceMotion) return;
-  el.animate([{ transform:'scale(1.14) rotate(-4deg)' }, { transform:'scale(.97) rotate(1deg)', offset:.6 }, { transform:'none' }], { duration:260, delay, easing:'ease-out' });
+function flip(el, delay = 0) {
+  if (!el || calm()) return;
+  el.animate([{ transform: 'perspective(600px) rotateY(90deg)', offset: 0 }, { transform: 'perspective(600px) rotateY(0)' }], { duration: 300, delay, easing: EASE, fill: 'backwards' });
 }
-// A wrong slap: the real card flies face-up onto the pile for everyone to see, then returns to the hand.
-function slapBack(card, slotEl, discEl){
-  if (!slotEl || !discEl || reduceMotion) return;
-  const from = slotEl.getBoundingClientRect(), to = discEl.getBoundingClientRect();
-  const holder = document.createElement('div');
-  holder.innerHTML = cardHtml(card, {});
-  const el = holder.firstElementChild;
+function slap(el, delay) {
+  if (!el || calm()) return;
+  el.animate([{ transform: 'scale(1.12) rotate(-4deg)' }, { transform: 'scale(.97) rotate(1deg)', offset: 0.6 }, { transform: 'none' }], { duration: 260, delay, easing: 'ease-out' });
+}
+// A wrong match: the real card flies face-up onto the pile for everyone to see, then goes home.
+function slapBack(card, home, pile, start) {
+  if (!home || !pile || calm()) return;
+  const from = home.getBoundingClientRect(), to = pile.getBoundingClientRect(), s0 = start || from;
+  const el = staticCard(card, 'flyer');
   el.style.cssText = `position:fixed;left:${from.left}px;top:${from.top}px;--w:${from.width}px;z-index:80;margin:0;pointer-events:none`;
-  document.body.appendChild(el);
-  slotEl.style.visibility = 'hidden';
+  document.body.append(el);
+  home.style.visibility = 'hidden';
   const dx = to.left - from.left, dy = to.top - from.top, s = to.width / from.width;
   const at = (sc, rot) => `translate(${dx}px,${dy}px) scale(${sc}) rotate(${rot}deg)`;
+  const first = `translate(${s0.left - from.left}px,${s0.top - from.top}px) scale(${s0.width / from.width})`;
   const a = el.animate([
-    { transform:'none', offset:0 },
-    { transform:at(s*1.14,-5), offset:.26 },
-    { transform:at(s*.97,1), offset:.32 },
-    { transform:at(s,0), offset:.36 },
-    { transform:at(s,0), offset:.68 },
-    { transform:'none', offset:1 },
-  ], { duration:1500, easing:'cubic-bezier(.3,.7,.2,1)' });
-  const shake = setTimeout(() => discEl.animate([{ transform:'translateX(0)' }, { transform:'translateX(-5px)' }, { transform:'translateX(5px)' }, { transform:'translateX(0)' }], { duration:240 }), 560);
-  a.onfinish = a.oncancel = () => {
-    clearTimeout(shake); el.remove();
-    const live = document.querySelector(`[data-anchor="${slotEl.dataset.anchor}"]`);
-    if (live) { live.style.visibility = ''; flip(live); }
-    slotEl.style.visibility = '';
-  };
+    { transform: first, offset: 0 }, { transform: at(s * 1.12, -5), offset: 0.24 }, { transform: at(s * 0.97, 1), offset: 0.3 },
+    { transform: at(s, 0), offset: 0.34 }, { transform: at(s, 0), offset: 0.7 }, { transform: 'none', offset: 1 },
+  ], { duration: 1500, easing: 'cubic-bezier(.3,.7,.2,1)' });
+  const wobble = setTimeout(() => pile.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-5px)' }, { transform: 'translateX(5px)' }, { transform: 'translateX(0)' }], { duration: 240 }), 540);
+  a.onfinish = a.oncancel = () => { clearTimeout(wobble); el.remove(); home.style.visibility = ''; flip(home); };
 }
-function flip(el, delay=0){
-  if (!el || reduceMotion) return;
-  el.animate([{ transform:'perspective(700px) rotateY(90deg)' }, { transform:'perspective(700px) rotateY(0)' }], { duration:320, delay, easing:'cubic-bezier(.2,.8,.2,1)' });
+function nudge(el) {
+  if (!el || calm()) return;
+  el.animate([{ transform: 'none' }, { transform: 'translateY(-8px) rotate(-3deg)', offset: 0.3 }, { transform: 'translateY(-8px) rotate(3deg)', offset: 0.7 }, { transform: 'none' }], { duration: 1000, easing: 'ease-in-out' });
 }
-function nudge(el){
-  if (!el || reduceMotion) return;
-  el.animate([{ transform:'none', outlineColor:'transparent' }, { transform:'translateY(-10px) rotate(-3deg)', outline:'2px dashed var(--sage-deep)', outlineOffset:'3px', offset:.3 }, { transform:'translateY(-10px) rotate(3deg)', outline:'2px dashed var(--sage-deep)', outlineOffset:'3px', offset:.7 }, { transform:'none' }], { duration:1100, easing:'ease-in-out' });
-}
-function animate(before){
-  const q = k => document.querySelector(`[data-anchor="${k}"]`);
-  const moved = new Set();
-  const fx = S.fx;
-  if (lastFx === null) lastFx = fx ? fx.n : 0;
-  else if (fx && fx.n !== lastFx) {
+function animate(before, fresh) {
+  const fx = S.fx, me = S.you, moved = new Set();
+  const nameOf = (i) => S.players[i]?.name || 'Someone';
+  const cards = [...document.querySelectorAll('.card[data-anchor]')];
+  if (lastFx === null) { lastFx = fx ? fx.n : 0; cards.forEach((el) => (el._was = undefined)); return; }
+  if (fx && fx.n !== lastFx) {
     lastFx = fx.n;
     if (fx.kind === 'deal') {
       const src = before.deck || q('deck')?.getBoundingClientRect();
-      const slots = [...document.querySelectorAll('[data-anchor^="p:"]')].sort((a,b) => +a.dataset.anchor.split(':')[2] - +b.dataset.anchor.split(':')[2]);
-      slots.forEach((el, n) => { moved.add(el.dataset.anchor); fly(el, src, n*55, 560); });
+      cards.filter((el) => el.dataset.anchor.startsWith('p:'))
+        .sort((a, b) => +a.dataset.anchor.split(':')[2] - +b.dataset.anchor.split(':')[2])
+        .forEach((el, n) => { moved.add(el.dataset.anchor); fly(el, src, n * 45, 480); });
     }
-    const slapMiss = fx.kind === 'match' && !fx.ok;
-    (fx.moves||[]).forEach((mv, n) => { const el = q(mv.to); if (el) { moved.add(mv.to); fly(el, before[mv.from], n*140 + (slapMiss ? 1500 : 0)); if (mv.to==='held' && mv.from==='deck' && el.dataset.face!=='X') flip(el, 420); } });
-    if (fx.kind === 'peek' && fx.by !== S.you) nudge(q(`p:${fx.pi}:${fx.si}`));
+    const miss = fx.kind === 'match' && !fx.ok;
+    (fx.moves || []).forEach((mv, n) => {
+      const el = q(mv.to);
+      if (!el) return;
+      moved.add(mv.to);
+      fly(el, before[mv.from], n * 120 + (miss ? 1500 : 0));
+      if (mv.to === 'held' && el.dataset.face !== 'X') flip(el, 360);
+    });
+    if (fx.kind === 'peek' && fx.by !== me) nudge(q(`p:${fx.pi}:${fx.si}`));
     if (fx.kind === 'match') {
       const slot = `p:${fx.who}:${fx.si}`;
       moved.add(slot); moved.add('discard');
-      if (fx.ok) { const d = q('discard'); fly(d, before[slot], 0, 380); slap(d, 360); }
-      else slapBack(fx.card, q(slot), q('discard'));
+      if (fx.ok) { const d = q('discard'); fly(d, before[slot], 0, 340); slap(d, 320); }
+      else slapBack(fx.card, q(slot), q('discard'), before[slot]);
     }
-    if (fx.kind === 'ace') toast(fx.who === S.you ? `${S.players[fx.by]?.name} played an Ace. You draw a card.` : `${S.players[fx.by]?.name} made ${S.players[fx.who]?.name} draw a card.`, fx.who === S.you ? 'warn' : '');
-    if (fx.kind === 'cactusPenalty') toast(`${S.players[fx.who]?.name} called Cactus without the lowest total and draws a penalty card.`, fx.who === S.you ? 'warn' : '');
-    if (fx.kind === 'cactus') banner('Cactus!', `${S.players[fx.who]?.name || 'Someone'} called it. One more turn each.`);
-    if (fx.kind === 'match' && fx.who !== S.you) toast(fx.ok ? `${S.players[fx.who]?.name} matched a ${pretty(fx.card)}${POWER_NAME[rank(fx.card)] ? ' and gets to use it' : ''}!` : `${S.players[fx.who]?.name}'s ${pretty(fx.card)} didn't match. Penalty card.`, fx.ok ? 'bloom' : '');
-    if (fx.kind === 'match' && fx.who === S.you && !fx.ok) toast(`No match. Your ${pretty(fx.card)} stays and you take a penalty card.`, 'warn');
+    if (fx.kind === 'ace') toast(fx.who === me ? `${nameOf(fx.by)} played an Ace. You draw a card.` : `${nameOf(fx.by)} made ${nameOf(fx.who)} draw a card.`, fx.who === me ? 'warn' : '');
+    if (fx.kind === 'cactusPenalty') toast(`${nameOf(fx.who)} called Cactus without the lowest total and draws a penalty card.`, fx.who === me ? 'warn' : '');
+    if (fx.kind === 'cactus') banner('Cactus!', `${fx.who === me ? 'You' : nameOf(fx.who)} called it. One more turn each.`);
+    if (fx.kind === 'match' && fx.who !== me) toast(fx.ok ? `${nameOf(fx.who)} matched a ${pretty(fx.card)}${POWER_NAME[rank(fx.card)] ? ' and gets to use it' : ''}!` : `${nameOf(fx.who)}'s ${pretty(fx.card)} didn't match. Penalty card.`, fx.ok ? 'sage' : '');
+    if (fx.kind === 'match' && fx.who === me && !fx.ok) toast(`No match. Your ${pretty(fx.card)} stays and you take a penalty card.`, 'warn');
+    if (fx.kind === 'match' && fx.who === me && fx.ok && POWER_NAME[rank(fx.card)]) toast(`Matched! Now use your ${POWER_NAME[rank(fx.card)]}.`, 'sage');
   }
-  const faces = {}, reveal = prevStatus === 'play' && S.status === 'roundEnd';
+  // Faces that changed without a move: peeks, reveals, round end (staggered so it reads as a reveal).
   let n = 0;
-  document.querySelectorAll('[data-anchor^="p:"],[data-anchor="discard"]').forEach(el => {
-    const k = el.dataset.anchor, f = el.dataset.face; faces[k] = f;
-    if (!moved.has(k) && prevFaces[k] !== undefined && prevFaces[k] !== f && f) flip(el, reveal ? 60 * n++ : 0);
-  });
-  prevStatus = S.status;
-  prevFaces = faces;
-  const mine = myTurn();
-  if (mine && !wasMyTurn && S.status==='play') {
-    const bar = document.querySelector('.turnbar');
-    if (bar && !reduceMotion) bar.animate([{ transform:'scale(.96)', opacity:.5 }, { transform:'none', opacity:1 }], { duration:360, easing:'cubic-bezier(.2,.8,.2,1)' });
-    if (!bar || bar.getBoundingClientRect().bottom < 0) toast(S.cactusBy!==null ? 'Your last turn.' : 'Your turn.', 'bloom');
+  const reveal = S.status === 'roundEnd';
+  for (const el of cards) {
+    const was = el._was; el._was = undefined;
+    if (fresh || was === undefined || moved.has(el.dataset.anchor) || !el.dataset.face) continue;
+    flip(el, reveal ? 70 * n++ : 0);
   }
-  wasMyTurn = mine;
+  const myTurn = S.status === 'play' && S.turn === me;
+  if (myTurn && !wasMyTurn && !calm()) $('.turnbar')?.animate([{ transform: 'scale(.97)', opacity: 0.6 }, { transform: 'none', opacity: 1 }], { duration: 320, easing: EASE });
 }
 
-function wire(before){
-  const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
-  on('copyBtn', async e => { try { await navigator.clipboard.writeText(location.href); toast('Invite link copied. Send it to your friends.'); } catch { toast(location.href); } });
-  on('inviteBtn', async () => { try { await navigator.clipboard.writeText(location.href); toast('Invite link copied. Send it to as many people as you like.'); } catch { toast(location.href); } });
-  on('leaveBtn', () => { if (S.you>=0 && (S.status==='lobby'||S.status==='roundEnd')) send({type:'leave'}); location.hash = ''; });
-  on('startBtn', () => send({type:'start'})); on('readyBtn', () => send({type:'ready'}));
-  on('drawBtn', () => send({type:'draw'})); on('takeBtn', () => send({type:'take'}));
-  on('cactusBtn', () => send({type:'cactus'})); on('discBtn', () => send({type:'discard'}));
-  on('skipBtn', () => { ui.sel=[]; send({type:'skip'}); }); on('skipTurnBtn', () => send({type:'skipTurn'}));
-  on('matchBtn', () => { ui.mode = ui.mode==='match' ? null : 'match'; render(); });
-  document.querySelectorAll('details.rules').forEach(d => d.addEventListener('toggle', () => { ui.rulesOpen = d.open; }));
-  const pileTap = (k, fn) => { const el = document.querySelector(`.card.click[data-anchor="${k}"]`); if (el) { el.onclick = fn; el.onkeydown = e => { if (e.key==='Enter'||e.key===' ') { e.preventDefault(); fn(); } }; } };
-  pileTap('deck', () => send({type:'draw'}));
-  pileTap('discard', () => send({type:'take'}));
-  document.querySelectorAll('[data-peek]').forEach(b => b.onclick = () => send({type:'setPeek', n:+b.dataset.peek}));
-  document.querySelectorAll('.card.click[data-anchor^="p:"]').forEach(el => {
-    const [, pi, si] = el.dataset.anchor.split(':').map(Number);
-    const go = () => onCard(pi, si);
-    el.onclick = go; el.onkeydown = e => { if (e.key==='Enter'||e.key===' ') { e.preventDefault(); go(); } };
-  });
-  animate(before);
+/* ---------- Queen peek ---------- */
+function posName(si, n) {
+  if (n <= 4) return ['top left', 'top right', 'bottom left', 'bottom right'][si];
+  return `row ${Math.floor(si / 2) + 1}, ${si % 2 ? 'right' : 'left'}`;
+}
+function showReveal(m) {
+  closeReveal(true);
+  const k = `${m.pi}:${m.si}`;
+  ui.flash[k] = m.card;
+  const P = S?.players[m.pi];
+  const whose = m.pi === S?.you ? 'Your' : `${P?.name || 'Their'}'s`;
+  const n = P?.hand.length || 4;
+  const big = staticCard(m.card, 'big', true);
+  const map = h('span', { class: 'map', 'aria-hidden': 'true' }, Array.from({ length: n }, (_, i) => h('i', { class: i === m.si ? 'on' : P?.hand[i] ? '' : 'gone' })));
+  const root = h('div', { class: 'reveal', role: 'dialog', 'aria-label': `${whose} card ${m.si + 1}: ${cardLabel(m.card)}` },
+    h('div', { class: 'reveal-panel' },
+      h('p', { class: 'reveal-who' }, h('b', { text: `${whose} card ${m.si + 1}` }), h('span', { text: posName(m.si, n) })),
+      big,
+      h('p', { class: 'reveal-pos' }, map, h('span', { text: 'Only you can see this. Tap to close.' })),
+      h('div', { class: 'reveal-bar' }, h('i'))));
+  root.addEventListener('click', () => closeReveal());
+  document.body.append(root);
+  ui.reveal = { k, root, timer: setTimeout(() => closeReveal(), 3000) };
+  render();
+  const src = q(`p:${k}`);
+  if (src && !calm()) {
+    const a = src.getBoundingClientRect(), b = big.getBoundingClientRect();
+    if (a.width && b.width) big.animate([{ transform: `translate(${a.left + a.width / 2 - (b.left + b.width / 2)}px,${a.top + a.height / 2 - (b.top + b.height / 2)}px) scale(${a.width / b.width})` }, { transform: 'none' }], { duration: 380, easing: EASE });
+  }
+}
+function closeReveal(quiet) {
+  const r = ui.reveal;
+  if (!r) return;
+  ui.reveal = null;
+  clearTimeout(r.timer);
+  delete ui.flash[r.k];
+  if (calm()) r.root.remove();
+  else { r.root.classList.add('out'); setTimeout(() => r.root.remove(), 180); }
+  if (!quiet && S) render();
 }
 
+motionPref.addEventListener?.('change', () => S && render());
 window.addEventListener('hashchange', route);
 route();
