@@ -251,6 +251,27 @@ function act(s, pid, m, online = new Set()) {
   return "Unknown move.";
 }
 
+// Who the table is waiting on, as seat indexes in seat order. Pure: depends only on state and who is online.
+export function waitingOn(s, online) {
+  const n = s.players.length;
+  if (s.status === "play") return [activePower(s)?.who ?? s.turn];
+  if (s.status === "peek") return s.players.map((p, i) => (p.ready ? -1 : i)).filter((i) => i >= 0);
+  if (s.status === "lobby" || s.status === "roundEnd") {
+    if (n < 2) return [];
+    const chooser = s.players.findIndex((p) => p.id === s.chooserId && online.has(p.id));
+    return [chooser >= 0 ? chooser : s.players.findIndex((p) => p.id === s.hostId)];
+  }
+  return [];
+}
+
+// Who a nudge from `pid` would poke: the people waited on, minus the sender. Returns an index array or an error string.
+export function nudgeTargets(s, pid, online) {
+  const me = s.players.findIndex((p) => p.id === pid);
+  if (me < 0) return "You're not seated at this table.";
+  const to = waitingOn(s, online).filter((i) => i !== me);
+  return to.length ? to : "Nobody to nudge right now.";
+}
+
 function view(s, pid, online) {
   const me = s.players.findIndex((p) => p.id === pid);
   const reveal = s.status === "roundEnd";
@@ -266,6 +287,7 @@ function view(s, pid, online) {
       hand: p.hand.map((c, si) => (c === null ? null : reveal || (i === me && s.status === "peek" && !p.ready && p.peeked.includes(si)) ? c : "X")),
     })),
     last: s.last, log: s.log, fx: s.fx || null,
+    waiting: waitingOn(s, online),
   };
 }
 

@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import INDEX_HTML from "../public/index.html";
 import CLIENT_JS from "../public/client.js.txt";
-import { act, join, view, ensureDeck, cleanName, newGame } from "./rules.js";
+import { act, join, nudgeTargets, view, ensureDeck, cleanName, newGame } from "./rules.js";
 
 // One Durable Object per table code. It holds the whole game and sends each
 // player a personal view, so nobody's browser ever receives other hidden cards.
@@ -34,6 +34,8 @@ export class Game extends DurableObject {
     this.ctx.acceptWebSocket(server);
     return new Response(null, { status: 101, webSocket: client });
   }
+
+  nudgedAt = new Map(); // pid -> last successful nudge time; in memory only, fine to lose on hibernation
 
   send(ws, obj) { try { ws.send(JSON.stringify(obj)); } catch {} }
 
@@ -73,6 +75,19 @@ export class Game extends DurableObject {
       if (Array.isArray(m.discard)) s.discard = m.discard;
       await this.ctx.storage.put("s", s);
       return this.broadcast();
+    }
+    // Ephemeral: no state change, no storage write, no broadcast of state.
+    if (m.type === "nudge") {
+      const socks = this.ctx.getWebSockets();
+      const online = new Set(socks.map((w) => w.deserializeAttachment()?.pid).filter(Boolean));
+      const to = nudgeTargets(s, pid, online);
+      if (typeof to === "string") return this.send(ws, { type: "error", msg: to });
+      const now = Date.now();
+      if (now - (this.nudgedAt.get(pid) ?? -Infinity) < 3000) return this.send(ws, { type: "error", msg: "Give them a second." });
+      this.nudgedAt.set(pid, now);
+      const from = s.players.findIndex((p) => p.id === pid);
+      for (const w of socks) this.send(w, { type: "nudge", from, to });
+      return;
     }
     if (m.type === "join") {
       const err = join(s, pid, m.name);

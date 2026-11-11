@@ -2,7 +2,7 @@
 // Run: node --test test/rules.test.mjs     Replay a game: FUZZ_SEED=<seed> FUZZ_GAMES=1 node --test test/rules.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { act, join, view, deal, endTurn, powerLine, handScore, val, newGame, setRandom } from "../src/rules.js";
+import { act, join, view, waitingOn, nudgeTargets, deal, endTurn, powerLine, handScore, val, newGame, setRandom } from "../src/rules.js";
 
 const GAMES = +(process.env.FUZZ_GAMES || 2000);
 const BASE_SEED = process.env.FUZZ_SEED !== undefined ? +process.env.FUZZ_SEED : 20240611;
@@ -257,6 +257,56 @@ test("join keeps its messages and rejoin renames", () => {
   assert.equal(s.players.length, 2);
 });
 
+test("waitingOn: lobby needs 2 players and waits on the host", () => {
+  const solo = seat(1);
+  assert.deepEqual(waitingOn(solo, allOnline(solo)), []);
+  const two = seat(2);
+  assert.deepEqual(waitingOn(two, allOnline(two)), [0]);
+});
+
+test("waitingOn: peek waits on everyone not ready, in seat order", () => {
+  const s = seat(4); setRandom(mulberry32(3)); deal(s);
+  s.players[1].ready = true; s.players[2].ready = true;
+  assert.deepEqual(waitingOn(s, allOnline(s)), [0, 3]);
+});
+
+test("waitingOn: play waits on the turn player, or on whoever holds the first power", () => {
+  const s = table(3, { turn: 1 });
+  assert.deepEqual(waitingOn(s, allOnline(s)), [1]);
+  const own = table(3, { turn: 1, phase: "power", power: "Q" });
+  assert.deepEqual(waitingOn(own, allOnline(own)), [1]);
+  const matched = table(3, { turn: 1, queue: [{ who: 2, power: "J" }] });
+  assert.deepEqual(waitingOn(matched, allOnline(matched)), [2]);
+  const both = table(3, { turn: 1, phase: "power", power: "Q", queue: [{ who: 2, power: "J" }] });
+  assert.deepEqual(waitingOn(both, allOnline(both)), [1]);
+});
+
+test("waitingOn: roundEnd waits on the winner if online, else the host", () => {
+  const s = seat(3); s.status = "roundEnd"; s.chooserId = "p2";
+  assert.deepEqual(waitingOn(s, allOnline(s)), [2]);
+  assert.deepEqual(waitingOn(s, new Set(["p0", "p1"])), [0]);
+});
+
+test("nudgeTargets: excludes the sender, errors when nobody else is waited on or the sender isn't seated", () => {
+  const peek = seat(3); setRandom(mulberry32(3)); deal(peek);
+  peek.players[1].ready = true;
+  assert.deepEqual(nudgeTargets(peek, "p1", allOnline(peek)), [0, 2]);
+  assert.deepEqual(nudgeTargets(peek, "p0", allOnline(peek)), [2]);
+  const play = table(3, { turn: 1 });
+  assert.deepEqual(nudgeTargets(play, "p0", allOnline(play)), [1]);
+  assert.equal(nudgeTargets(play, "p1", allOnline(play)), "Nobody to nudge right now.");
+  assert.equal(nudgeTargets(play, "ghost", allOnline(play)), "You're not seated at this table.");
+  const solo = seat(1);
+  assert.equal(nudgeTargets(solo, "p0", allOnline(solo)), "Nobody to nudge right now.");
+});
+
+test("view().waiting matches waitingOn", () => {
+  const s = table(3, { turn: 2 });
+  assert.deepEqual(view(s, "p0", allOnline(s)).waiting, [2]);
+  const l = seat(2);
+  assert.deepEqual(view(l, "p1", allOnline(l)).waiting, [0]);
+});
+
 /* ---------------- fuzz ---------------- */
 
 const JUNK = [-1, 0, 1, 2, 3, 4, 5, 1.5, "1", "0", null, undefined, NaN, 99, true, false, {}, [], "length", Infinity, -0];
@@ -347,6 +397,18 @@ function structural(g) {
   if (n) { assert.ok(s.players.some((p) => p.id === s.hostId), "host seated"); assert.ok(s.players.some((p) => p.id === s.chooserId), "chooser seated"); }
   s.players.forEach((p) => { if (s.status === "peek") assert.ok(p.peeked.length <= s.peekCount); p.hand.forEach((c) => assert.ok(c === null || typeof c === "string")); });
   assert.equal(new Set(s.players.map((p) => p.id)).size, n, "unique ids");
+  const w = waitingOn(s, g.online);
+  w.forEach((i) => assert.ok(Number.isInteger(i) && i >= 0 && i < n, `waiting index ${i}`));
+  assert.deepEqual(w, [...w].sort((a, b) => a - b), "waiting in seat order");
+  assert.equal(new Set(w).size, w.length);
+  if (s.status === "play") assert.equal(w.length, 1, "play waits on exactly one player");
+  assert.deepEqual(view(s, "ghost", g.online).waiting, w);
+  const snap = norm(s);
+  for (const p of [...s.players.map((x) => x.id), "ghost"]) {
+    const t = nudgeTargets(s, p, g.online);
+    if (typeof t !== "string") t.forEach((i) => assert.ok(w.includes(i) && s.players[i].id !== p));
+    assert.equal(norm(s), snap, "nudge decision mutated state");
+  }
 }
 
 function viewChecks(g) {
